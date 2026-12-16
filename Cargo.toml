@@ -1,6 +1,6 @@
 [package]
 name = "neleus-db"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 # Let-chains in the engine and server need 1.88.
 rust-version = "1.88"
@@ -9,7 +9,6 @@ default-run = "neleus-db"
 description = "Content-addressed database in Rust for AI agent memory. Every write is a Merkle-DAG object with an offline proof, so you can show what an agent retrieved and when. Immutable history, a retrieval audit log, and policy checks at write time. Local-first, no async runtime."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/auralshin/neleus-db"
-homepage = "https://github.com/auralshin/neleus-db"
 documentation = "https://docs.rs/neleus-db"
 readme = "README.md"
 keywords = ["merkle", "ai-agents", "provenance", "audit", "content-addressed"]
