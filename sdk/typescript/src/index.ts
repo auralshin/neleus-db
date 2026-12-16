@@ -117,6 +117,10 @@ function split(text: string, size: number, overlap: number): string[] {
 // Node-only modules load on demand, so the client still loads in browsers.
 const node = (name: string): Promise<any> => import(`node:${name}`);
 
+// Optional peer: with @opentelemetry/api installed, a search tags the active span.
+const OTEL: string = "@opentelemetry/api";
+let otel: Promise<any> | undefined;
+
 // Seed-only PKCS#8 header for an ML-DSA-65 private key.
 const MLDSA65_SEED_PKCS8 = "3034020100300b060960864801650304031204228020";
 
@@ -280,7 +284,7 @@ export class Client {
       top_k: opts.topK ?? 10,
       filter: opts.filter ?? null,
     };
-    if (!this.clientKey) return this.checkReceipt(await this.json("POST", "/v1/search", body));
+    if (!this.clientKey) return this.tagSpan(at, await this.checkReceipt(await this.json("POST", "/v1/search", body)));
     const crypto = await node("crypto");
     const request = JSON.stringify({ ...body, nonce: toHex(crypto.randomBytes(16)) });
     const key = crypto.createPrivateKey({
@@ -289,7 +293,17 @@ export class Client {
       type: "pkcs8",
     });
     const signature = toHex(crypto.sign(null, new TextEncoder().encode(request), key));
-    return this.checkReceipt(await this.json("POST", "/v1/search", { request, signature }), signature);
+    return this.tagSpan(at, await this.checkReceipt(await this.json("POST", "/v1/search", { request, signature }), signature));
+  }
+
+  private async tagSpan(at: string, res: SearchResult): Promise<SearchResult> {
+    otel ??= import(OTEL).catch(() => null);
+    (await otel)?.trace?.getActiveSpan?.()?.setAttributes({
+      "neleus.head": at,
+      "neleus.commit": res.commit,
+      "neleus.record": res.audit_manifest,
+    });
+    return res;
   }
 
   // With `serverKey`, the receipt must verify and name exactly what was served.

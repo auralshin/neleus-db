@@ -44,7 +44,19 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
+try:  # optional: links searches and runs to the caller's active span
+    from opentelemetry import trace as _otel
+except ImportError:
+    _otel = None
+
 DEFAULT_PORT = 7117
+
+
+def _span_trace_id() -> Optional[str]:
+    if _otel is None:
+        return None
+    ctx = _otel.get_current_span().get_span_context()
+    return format(ctx.trace_id, "032x") if ctx.is_valid else None
 
 
 class NeleusError(Exception):
@@ -347,6 +359,11 @@ class Client:
         })
         if self._server_key is not None:
             self._check_receipt(res)
+        if _otel is not None:
+            _otel.get_current_span().set_attributes({
+                "neleus.head": at, "neleus.commit": res["commit"],
+                "neleus.record": res["audit_manifest"],
+            })
         return res
 
     def _check_receipt(self, res: dict) -> None:
@@ -440,7 +457,7 @@ class AgentRun:
         self._author = author
         # trace_id groups runs across agent handoffs and model switches;
         # parent_span is the parent run's manifest hash (a verifiable span edge).
-        self._trace_id = trace_id
+        self._trace_id = trace_id or _span_trace_id()
         self._parent_span = parent_span
         self._delegated_from = delegated_from
         self._subject = subject
