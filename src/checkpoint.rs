@@ -117,6 +117,23 @@ impl<'a> CheckpointStore<'a> {
         Self { db }
     }
 
+    /// Post a checkpoint to the policy webhook, if one is set.
+    pub fn announce(&self, hash: Hash) -> Result<Option<std::thread::JoinHandle<()>>> {
+        let c = self.get(hash)?;
+        Ok(crate::policy::notify_webhook(
+            &self.db.root,
+            "checkpoint",
+            c.created_at,
+            serde_json::json!({
+                "head": c.head,
+                "checkpoint": hash.to_string(),
+                "commit": c.commit.to_string(),
+                "sequence": c.sequence,
+                "signed": c.signature.is_some(),
+            }),
+        ))
+    }
+
     /// Append a checkpoint for `head`'s current commit.
     pub fn create(&self, head: &str, signer: Option<&MlDsaSigner>) -> Result<Hash> {
         let commit = self
@@ -369,6 +386,26 @@ mod tests {
     fn commit(db: &Database, msg: &str) -> Hash {
         db.create_commit_at_head("main", "agent", msg, vec![])
             .unwrap()
+    }
+
+    #[test]
+    fn a_checkpoint_is_announced_to_the_policy_webhook() {
+        let (_tmp, db) = test_db();
+        let store = CheckpointStore::new(&db);
+        commit(&db, "c1");
+        let cp = store.create("main", None).unwrap();
+        assert!(store.announce(cp).unwrap().is_none());
+
+        let (url, received) = crate::alert::capture_one();
+        let set = crate::policy::PolicySet {
+            webhook: Some(url),
+            ..Default::default()
+        };
+        crate::policy::store(&db.root, set).unwrap();
+        store.announce(cp).unwrap().unwrap().join().unwrap();
+        let request = received.join().unwrap();
+        assert!(request.contains(r#""kind":"checkpoint""#), "{request}");
+        assert!(request.contains(&cp.to_string()));
     }
 
     #[test]
