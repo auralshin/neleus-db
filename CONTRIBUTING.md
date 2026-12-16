@@ -57,6 +57,16 @@ console build, `cargo test`, `cargo build --release`, and the SDK suites
 (Rust tests, Python-native check, TypeScript tests). Run `cargo clippy`
 locally; CI does not run it.
 
+## Releasing
+
+1. Merge a `chore: release X.Y.Z` PR that sets the version in `Cargo.toml`
+   and `docs/openapi.json`.
+2. Push a signed tag `vX.Y.Z` on that commit.
+
+`.github/workflows/release.yml` then runs the tests, attaches Linux and macOS
+binaries to a GitHub Release, and publishes the crate through crates.io
+trusted publishing.
+
 ## Style
 
 - Match the surrounding code. Comments are one line, only where the why is
