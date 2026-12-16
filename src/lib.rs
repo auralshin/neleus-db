@@ -75,6 +75,7 @@ pub mod gc;
 pub mod hash;
 pub(crate) mod lock;
 pub mod manifest;
+pub mod mcp;
 pub mod merkle;
 pub mod object_store;
 pub mod pack;
