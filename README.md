@@ -28,7 +28,7 @@ rewritten afterwards.
   session memory over stdio.
 - Policy engine: rules checked at write time, with a tamper-evident event log.
 - Also: session memory with TTL, subject erasure, encryption at rest,
-  replication (`db push` / `db pull`).
+  replication (`db push` / `db pull`, to a peer or an S3 bucket).
 
 ## Install
 

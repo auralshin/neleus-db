@@ -372,7 +372,8 @@ enum SessionCommands {
 enum DbCommands {
     Init {
         path: PathBuf,
-        /// Create a replica of this `serve` peer (adopts its boundary key).
+        /// Create a replica of this `serve` peer or `s3://bucket/key` pack
+        /// (adopts its boundary key).
         #[arg(long)]
         replica_of: Option<String>,
         /// Env var holding the bearer token for `--replica-of`.
@@ -421,18 +422,20 @@ enum DbCommands {
         #[arg(long, default_value_t = 3600)]
         grace_secs: u64,
     },
-    /// Pull missing objects + fast-forward refs from a remote `serve` peer.
+    /// Pull missing objects + fast-forward refs from a remote `serve` peer
+    /// or an S3 pack.
     Pull {
-        /// Remote base URL, e.g. http://127.0.0.1:7117
+        /// Remote base URL, e.g. http://127.0.0.1:7117, or s3://bucket/key
         #[arg(long)]
         remote: String,
         /// Env var holding the bearer token (admin key on the remote).
         #[arg(long, default_value = "NELEUS_DB_TOKEN")]
         token_env: String,
     },
-    /// Push this database to a remote `serve` peer (fast-forward only).
+    /// Push this database to a remote `serve` peer or an S3 pack
+    /// (fast-forward only).
     Push {
-        /// Remote base URL, e.g. http://127.0.0.1:7117
+        /// Remote base URL, e.g. http://127.0.0.1:7117, or s3://bucket/key
         #[arg(long)]
         remote: String,
         /// Env var holding the bearer token (admin key on the remote).
@@ -759,6 +762,9 @@ fn main() -> Result<()> {
                 token_env,
             } => {
                 match replica_of {
+                    Some(remote) if remote.starts_with(neleus_db::s3::SCHEME) => {
+                        neleus_db::s3::clone(&path, &remote, "aws")?;
+                    }
                     Some(remote) => {
                         let token = std::env::var(&token_env).ok();
                         neleus_db::sync::clone(&path, &remote, token.as_deref())?;
@@ -904,9 +910,12 @@ fn main() -> Result<()> {
             DbCommands::Pull { remote, token_env } => {
                 let token = std::env::var(&token_env).ok();
                 let db = Database::open(&db_path)?;
-                let report = neleus_db::sync::pull(&db, &remote, token.as_deref(), &|head| {
-                    enforce_cli_write(&db, "pack", head, false)
-                })?;
+                let gate = |head: &str| enforce_cli_write(&db, "pack", head, false);
+                let report = if remote.starts_with(neleus_db::s3::SCHEME) {
+                    neleus_db::s3::pull(&db, &remote, "aws", &gate)?
+                } else {
+                    neleus_db::sync::pull(&db, &remote, token.as_deref(), &gate)?
+                };
                 emit(
                     json_output,
                     serde_json::json!({
@@ -927,13 +936,22 @@ fn main() -> Result<()> {
             DbCommands::Push { remote, token_env } => {
                 let token = std::env::var(&token_env).ok();
                 let db = Database::open(&db_path)?;
-                let response = neleus_db::sync::push(&db, &remote, token.as_deref())?;
-                emit(
-                    json_output,
-                    serde_json::from_str(&response)
-                        .unwrap_or_else(|_| serde_json::json!({"response": response})),
-                    &response,
-                )?;
+                if remote.starts_with(neleus_db::s3::SCHEME) {
+                    neleus_db::s3::push(&db, &remote, "aws")?;
+                    emit(
+                        json_output,
+                        serde_json::json!({"pushed": remote}),
+                        &format!("pushed to {remote}"),
+                    )?;
+                } else {
+                    let response = neleus_db::sync::push(&db, &remote, token.as_deref())?;
+                    emit(
+                        json_output,
+                        serde_json::from_str(&response)
+                            .unwrap_or_else(|_| serde_json::json!({"response": response})),
+                        &response,
+                    )?;
+                }
             }
         },
         Commands::Blob { command } => {

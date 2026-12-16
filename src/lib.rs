@@ -85,6 +85,7 @@ pub mod policy;
 pub mod provenance;
 pub mod refs;
 pub mod retrieval_proof;
+pub mod s3;
 pub mod server;
 pub mod session;
 pub mod signing;

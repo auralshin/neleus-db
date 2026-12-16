@@ -249,3 +249,5 @@ a commit in that head's history. In the SDKs, pass `head` and
   concurrent searches on a head share one record update.
 - Durability modes are in [docs/security.md](docs/security.md); write-time
   policies in [docs/policy.md](docs/policy.md).
+- Replicate to another `serve` or to an S3-compatible bucket with
+  `db push` / `db pull` ([docs/cli.md](docs/cli.md#db)).
