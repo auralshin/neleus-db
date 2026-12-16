@@ -70,6 +70,30 @@ fn verifier() -> PathBuf {
 }
 
 #[test]
+fn embedder_stores_vectors_and_embeds_queries() {
+    let f = serve();
+    // One count per topic word, so related texts point the same way.
+    let c = client(&f).with_embedder(|texts| {
+        Ok(texts
+            .iter()
+            .map(|t| ["cat", "invoice", "street"].map(|w| t.matches(w).count() as f32 + 0.01).to_vec())
+            .collect())
+    });
+    let text = "cats purr when content. invoices are due in thirty days.";
+    let opts = DocOpts { chunk_size: Some(24), overlap: Some(0), ..Default::default() };
+    c.put_document("main", "kb.md", text, opts).unwrap();
+
+    let opts = SearchOpts {
+        mode: Some("vector".into()),
+        query: Some("unpaid invoice".into()),
+        top_k: Some(1),
+        ..Default::default()
+    };
+    let found = c.search("main", opts).unwrap();
+    assert!(found.hits[0].preview.contains("invoices"), "{:?}", found.hits);
+}
+
+#[test]
 fn signed_search_receipts_verify() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("db");

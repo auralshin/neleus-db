@@ -83,6 +83,10 @@ pub struct DocManifest {
     /// Applies to every chunk of this document (v3+).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<ChunkMetadata>,
+    /// One vector blob per chunk, in `chunks` order; absent when the caller
+    /// sent none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<Vec<Hash>>,
 }
 
 /// Summary over chunks or child summaries (hierarchical retrieval).
@@ -352,8 +356,60 @@ impl ManifestStore {
             chunks: chunk_hashes,
             original,
             metadata: metadata.filter(|m| !m.is_empty()),
+            embeddings: None,
         };
         self.put_manifest(&doc)
+    }
+
+    /// Store a document the caller already cut into `chunks`. `embeddings`,
+    /// when given, holds one vector per chunk, all of one size.
+    pub fn put_doc_manifest_from_chunks(
+        &self,
+        blob_store: &BlobStore,
+        source: String,
+        original: &[u8],
+        chunks: Vec<Vec<u8>>,
+        embeddings: Option<Vec<Vec<f32>>>,
+        metadata: Option<ChunkMetadata>,
+    ) -> Result<Hash> {
+        if chunks.is_empty() || chunks.iter().any(Vec::is_empty) {
+            return Err(anyhow!("a document needs at least one chunk, none empty"));
+        }
+        if let Some(vectors) = &embeddings {
+            let dim = vectors.first().map_or(0, Vec::len);
+            if vectors.len() != chunks.len()
+                || dim == 0
+                || vectors
+                    .iter()
+                    .any(|v| v.len() != dim || v.iter().any(|x| !x.is_finite()))
+            {
+                return Err(anyhow!(
+                    "embeddings must be one finite vector per chunk, all the same size"
+                ));
+            }
+        }
+        let original = blob_store.put(original)?;
+        let chunks = blob_store.put_many(chunks)?;
+        let embeddings = embeddings
+            .map(|vectors| {
+                let blobs = vectors.iter().map(crate::canonical::to_cbor);
+                blob_store.put_many(blobs.collect::<Result<_>>()?)
+            })
+            .transpose()?;
+        self.put_manifest(&DocManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            source,
+            created_at: now_unix()?,
+            chunking: ChunkingSpec {
+                method: "provided".into(),
+                chunk_size: 0,
+                overlap: 0,
+            },
+            chunks,
+            original,
+            metadata: metadata.filter(|m| !m.is_empty()),
+            embeddings,
+        })
     }
 }
 
@@ -370,6 +426,7 @@ impl ManifestReferences for DocManifest {
         let mut out = Vec::with_capacity(self.chunks.len() + 1);
         out.push(self.original);
         out.extend(self.chunks.iter().copied());
+        out.extend(self.embeddings.iter().flatten().copied());
         out
     }
 }
@@ -561,6 +618,7 @@ mod tests {
             chunks: vec![bs.put(b"chunk").unwrap()],
             original: bs.put(b"orig").unwrap(),
             metadata: None,
+            embeddings: None,
         };
 
         let h = ms.put_manifest(&doc).unwrap();
@@ -585,6 +643,7 @@ mod tests {
             chunks: vec![bs.put(b"chunk").unwrap()],
             original: bs.put(b"orig").unwrap(),
             metadata: None,
+            embeddings: None,
         };
 
         let a = ms.put_manifest(&doc).unwrap();
@@ -670,6 +729,7 @@ mod tests {
             chunks: vec![c1, c2],
             original,
             metadata: None,
+            embeddings: None,
         };
         let _h = ms.put_manifest(&doc).unwrap();
 

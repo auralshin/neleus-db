@@ -82,7 +82,8 @@ height.
 
 ## Manifests
 
-Schema version 6. `DocManifest` (document, chunking spec, chunk hashes),
+Schema version 6. `DocManifest` (document, chunking spec, chunk hashes,
+optional vector per chunk),
 `ChunkManifest` (text, byte range, optional embedding and metadata),
 `SummaryManifest`, `RunManifest` (a model call with prompt, outputs, tool
 calls, retrieved chunks, and trace lineage; model identity is as declared by

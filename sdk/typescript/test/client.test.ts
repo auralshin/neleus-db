@@ -13,7 +13,8 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Client } from "../dist/index.js";
+import { createServer } from "node:http";
+import { Client, openAIEmbedder } from "../dist/index.js";
 
 const BIN = process.env.NELEUS_BIN ?? join(import.meta.dirname, "../../../target/release/neleus-db");
 process.env.NELEUS_VERIFY ??= join(BIN, "../neleus-verify");
@@ -82,6 +83,36 @@ async function waitFor(pred: () => Promise<boolean>, ms = 5000) {
 
 const maybe = (name: string, fn: () => Promise<void>) =>
   test(name, { skip: available ? false : "release binary not built (see file header)" }, fn);
+
+maybe("an embedder stores vectors and embeds queries", async () => {
+  // Stands in for an OpenAI-compatible /embeddings endpoint: one count per topic word.
+  const fake = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      const { input, model } = JSON.parse(body) as { input: string[]; model: string };
+      assert.equal(req.url, "/v1/embeddings");
+      assert.equal(req.headers.authorization, "Bearer k");
+      assert.equal(model, "m");
+      const data = input
+        .map((t, index) => ({ index, embedding: ["cat", "invoice", "street"].map((w) => t.split(w).length - 0.99) }))
+        .reverse();
+      res.end(JSON.stringify({ data }));
+    });
+  });
+  await new Promise<void>((r) => fake.listen(0, "127.0.0.1", r));
+  const port = (fake.address() as { port: number }).port;
+  try {
+    const embed = openAIEmbedder({ model: "m", baseUrl: `http://127.0.0.1:${port}/v1/`, apiKey: "k" });
+    const c = new Client(url, { token, embed });
+    const text = "cats purr when content. invoices are due in thirty days.";
+    await c.putDocument("emb", "kb.md", text, { chunkSize: 24, overlap: 0 });
+    const res = await c.search("emb", { query: "unpaid invoice", mode: "vector", topK: 1 });
+    assert.match(res.hits[0].preview, /invoices/);
+  } finally {
+    fake.close();
+  }
+});
 
 maybe("ingest, search, prove, verify", async () => {
   const c = new Client(url, { token });

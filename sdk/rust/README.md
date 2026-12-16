@@ -30,7 +30,8 @@ Methods: `health`, `blob_put`, `blob_get`, `put_document`, `commit`, `search`,
 
 Options, chained on the client: `with_server_key` (check each search
 receipt), `with_client_key` (sign each search), `with_verifier` (path to
-`neleus-verify`; default `$NELEUS_VERIFY`, else `PATH`).
+`neleus-verify`; default `$NELEUS_VERIFY`, else `PATH`),
+`with_embedder` (store a vector per chunk and embed each query).
 
 Test: `cargo build --bin neleus-verify` in the repo root, then `cargo test`
 here (starts an in-process server).

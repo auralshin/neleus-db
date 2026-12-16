@@ -52,6 +52,9 @@ verification detects, including seeded tamper-injection trials.
   bundle is rejected as a replay. Chunk proofs are one commit plus a state path to the manifest's
   `__manifests__/` index key; they can carry an inclusion anchor
   (`prove_chunk_anchored`).
+- A document's vectors come only from the caller: `/v1/documents` with
+  `chunks` stores one per chunk in `DocManifest.embeddings` (absent when none,
+  so text-only manifests hash as before). One vector length per head.
 - Tenant-scoped vector queries use the tenant's own graph or an exact scan,
   never the shared graph.
 - Durability (`full` | `barrier` | `os`, default `full`) is process-wide, set

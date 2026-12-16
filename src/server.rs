@@ -1077,7 +1077,21 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
             let v = parse_json(&req.body)?;
             let head = scope_head(req, str_field(&v, "head")?)?;
             let source = str_field(&v, "source")?;
-            let text = str_field(&v, "text")?;
+            // Caller-cut chunks, each with an optional vector; `text` is then
+            // only the stored original.
+            #[derive(serde::Deserialize)]
+            struct ChunkIn {
+                text: String,
+                embedding: Option<Vec<f32>>,
+            }
+            let provided: Option<Vec<ChunkIn>> = match v.get("chunks") {
+                None | Some(Value::Null) => None,
+                Some(c) => Some(
+                    serde_json::from_value(c.clone())
+                        .map_err(|e| anyhow!("bad request: invalid chunks: {e}"))?,
+                ),
+            };
+            let set = |k: &str| v.get(k).is_some_and(|x| !x.is_null());
             let chunk_size = v.get("chunk_size").and_then(Value::as_u64).unwrap_or(512) as usize;
             // Default the overlap to the window, so shrinking `chunk_size`
             // alone cannot fail the bound below on a value the caller never set.
@@ -1088,12 +1102,26 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
             // Chunking advances by `chunk_size - overlap`, so a near-equal pair
             // steps one byte at a time: an 8 MiB body would yield ~8M chunks,
             // one CAS entry each. Keeping the advance at half the window bounds
-            // that at body_len / (MIN_CHUNK_SIZE / 2).
-            if chunk_size < MIN_CHUNK_SIZE || overlap > chunk_size / 2 {
-                bail!(
+            // that at body_len / (MIN_CHUNK_SIZE / 2); provided chunks get the
+            // same count bound.
+            match &provided {
+                Some(chunks) => {
+                    if set("chunk_size") || set("overlap") {
+                        bail!("bad request: chunk_size and overlap do not apply to 'chunks'");
+                    }
+                    if chunks.len() > req.body.len() / (MIN_CHUNK_SIZE / 2) {
+                        bail!("bad request: too many chunks for this request size");
+                    }
+                    let with_vector = chunks.iter().filter(|c| c.embedding.is_some()).count();
+                    if with_vector != 0 && with_vector != chunks.len() {
+                        bail!("bad request: give every chunk an embedding or none");
+                    }
+                }
+                None if chunk_size < MIN_CHUNK_SIZE || overlap > chunk_size / 2 => bail!(
                     "bad request: chunk_size must be at least {MIN_CHUNK_SIZE} and overlap at \
                      most half of it"
-                );
+                ),
+                None => {}
             }
             let mut metadata: Option<crate::manifest::ChunkMetadata> = match v.get("metadata") {
                 None | Some(Value::Null) => None,
@@ -1121,18 +1149,45 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
                     has_provenance: false,
                 },
             )?;
-            let (manifest, commit) = engine.put_document(
-                head,
-                source,
-                text.as_bytes(),
-                crate::manifest::ChunkingSpec {
-                    method: "fixed".into(),
-                    chunk_size,
-                    overlap,
-                },
-                metadata,
-                &author,
-            )?;
+            let (manifest, commit) = match provided {
+                Some(chunks) => {
+                    let original = match v.get("text").and_then(Value::as_str) {
+                        Some(text) => text.to_string(),
+                        None => chunks.iter().map(|c| c.text.as_str()).collect(),
+                    };
+                    let embedded = chunks.first().is_some_and(|c| c.embedding.is_some());
+                    let (texts, vectors): (Vec<_>, Vec<_>) = chunks
+                        .into_iter()
+                        .map(|c| (c.text.into_bytes(), c.embedding.unwrap_or_default()))
+                        .unzip();
+                    engine
+                        .put_document_chunks(
+                            head,
+                            source,
+                            original.as_bytes(),
+                            texts,
+                            embedded.then_some(vectors),
+                            metadata,
+                            &author,
+                        )
+                        .map_err(|e| match e.to_string() {
+                            m if m.starts_with("bad request") => e,
+                            m => anyhow!("bad request: {m}"),
+                        })?
+                }
+                None => engine.put_document(
+                    head,
+                    source,
+                    str_field(&v, "text")?.as_bytes(),
+                    crate::manifest::ChunkingSpec {
+                        method: "fixed".into(),
+                        chunk_size,
+                        overlap,
+                    },
+                    metadata,
+                    &author,
+                )?,
+            };
             Ok(Response::Json(
                 200,
                 json!({"manifest": manifest.to_string(), "commit": commit.to_string()}),
@@ -1922,6 +1977,99 @@ mod tests {
         let ok = http_request(&url, "GET", "/v1/health", token.as_deref(), &[], None).unwrap();
         let v: Value = serde_json::from_slice(&ok).unwrap();
         assert_eq!(v["ok"], true);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn caller_cut_chunks_carry_vectors_into_search_and_proofs() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, url, token) = start_server(&tmp, false);
+        let token = token.as_deref();
+        let ingest = |body: Value| {
+            http_request(
+                &url,
+                "POST",
+                "/v1/documents",
+                token,
+                &[("content-type", "application/json")],
+                Some(body.to_string().as_bytes()),
+            )
+        };
+
+        let doc = post_json(
+            &url,
+            "/v1/documents",
+            token,
+            json!({"head": "main", "source": "kb.md", "chunks": [
+                {"text": "cats purr when content", "embedding": [1.0, 0.0, 0.0]},
+                {"text": "invoices are due in thirty days", "embedding": [0.0, 1.0, 0.0]},
+            ]}),
+        );
+        let found = post_json(
+            &url,
+            "/v1/search",
+            token,
+            json!({"at": "main", "mode": "vector", "embedding": [0.1, 0.9, 0.0], "top_k": 1}),
+        );
+        assert_eq!(found["commit"], doc["commit"]);
+        let hit = &found["hits"][0];
+        assert!(
+            hit["preview"].as_str().unwrap().contains("invoices"),
+            "{found}"
+        );
+        let proof = post_json(
+            &url,
+            "/v1/proofs/chunk",
+            token,
+            json!({"commit": found["commit"], "chunk": hit["chunk"], "include_content": true}),
+        );
+        let verified = post_json(&url, "/v1/proofs/verify", token, proof);
+        assert_eq!(verified["valid"], true, "{verified}");
+
+        // Erasing a subject takes its text (one blob: the only chunk is also
+        // the original) and its vector.
+        post_json(
+            &url,
+            "/v1/documents",
+            token,
+            json!({"head": "main", "source": "u1.md", "metadata": {"subject": "u1"}, "chunks": [
+                {"text": "ada lives on elm street", "embedding": [0.0, 0.0, 1.0]},
+            ]}),
+        );
+        let nearest = |v: Value| {
+            let body = json!({"at": "main", "mode": "vector", "embedding": v, "top_k": 1});
+            post_json(&url, "/v1/search", token, body)["hits"][0]["preview"].to_string()
+        };
+        assert!(nearest(json!([0.0, 0.0, 1.0])).contains("elm street"));
+        let erased = post_json(&url, "/v1/erasure", token, json!({"subject": "u1"}));
+        assert_eq!(erased["blobs"].as_array().unwrap().len(), 2, "{erased}");
+        assert!(!nearest(json!([0.0, 0.0, 1.0])).contains("elm street"));
+
+        for (bad, why) in [
+            (
+                json!({"chunks": [{"text": "a", "embedding": [1.0]}, {"text": "b"}]}),
+                "every chunk",
+            ),
+            (
+                json!({"chunks": [{"text": "a", "embedding": [1.0, 0.0]}]}),
+                "dimensions",
+            ),
+            (
+                json!({"chunks": [{"text": "a"}], "chunk_size": 128}),
+                "do not apply",
+            ),
+            (json!({"chunks": []}), "at least one chunk"),
+        ] {
+            let mut body = bad;
+            body["head"] = json!("main");
+            body["source"] = json!("bad.md");
+            let refused = ingest(body).unwrap_err().to_string();
+            assert!(
+                refused.contains("400") && refused.contains(why),
+                "{why}: {refused}"
+            );
+        }
 
         handle.shutdown();
     }

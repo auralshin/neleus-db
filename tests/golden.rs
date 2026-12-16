@@ -82,6 +82,7 @@ fn golden_encodings() {
         chunks: vec![h(15)],
         original: h(16),
         metadata: meta(),
+        embeddings: None,
     };
     let summary = SummaryManifest {
         schema_version: 1,

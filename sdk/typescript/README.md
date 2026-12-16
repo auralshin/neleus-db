@@ -30,6 +30,11 @@ Methods: `health`, `blobPut`, `blobGet`, `chunkText`, `putDocument`,
 `checkpoint`, `auditQueries`, `exportBundle`, `run`. Errors throw
 `NeleusError` with `.code`, `.hint`, `.status`.
 
+Embeddings: `new Client(url, { token, embed })` stores a vector per chunk in
+`putDocument` and embeds the query in `search`. `embed` is any
+`(texts: string[]) => number[][]`; `openAIEmbedder({ model, baseUrl?, apiKey? })`
+calls an OpenAI-compatible `/embeddings` endpoint.
+
 Test: `npm run build && npm test` (needs `cargo build --release` at the repo
 root, or `NELEUS_BIN`).
 

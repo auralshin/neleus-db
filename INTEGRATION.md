@@ -7,8 +7,11 @@ See [docs/concepts.md](docs/concepts.md) for the model,
 for commands.
 
 neleus is one binary or an embedded library with no service dependencies.
-Embeddings are yours: pass vectors to `vector`/`hybrid` search, or search text
-only. `semantic` mode is BM25 keyword search. TLS is terminated by a proxy in
+Embeddings are yours: neleus never calls a model. Give an SDK client an
+`embed` function and it cuts each document, stores a vector per chunk, and
+embeds each query; or send `chunks` with vectors yourself
+([docs/http-api.md](docs/http-api.md)). Without vectors, search is keyword
+only: `semantic` mode is BM25. TLS is terminated by a proxy in
 front of `serve`.
 
 ## Pick a path
@@ -41,6 +44,20 @@ neleus.connect("neleus://nlk_…@127.0.0.1:7117")     # Python
 connect("neleus://nlk_…@127.0.0.1:7117")            # TypeScript
 Client::connect("neleus://nlk_…@127.0.0.1:7117")    # Rust
 ```
+
+Embeddings, through any OpenAI-compatible `/embeddings` endpoint or your own
+function (texts in, one vector each out):
+
+```
+neleus.connect(url, embed=neleus.openai_embedder("text-embedding-3-small"))          # Python
+new Client(url, { token, embed: openAIEmbedder({ model: "text-embedding-3-small" }) })  // TypeScript
+Client::connect(url)?.with_embedder(|texts| my_embed(texts))                           // Rust
+```
+
+The key comes from `OPENAI_API_KEY`; pass `base_url` / `baseUrl` for Voyage,
+Ollama, vLLM, LiteLLM and the like. The Rust client is http-only, so it takes
+a function and has no built-in caller. With an embedder, chunks are cut in the
+SDK by characters (`chunk_size` 512, `overlap` 64 by default).
 
 Default port is 7117. With no argument, Python and TypeScript read
 `NELEUS_URL`. `serve` on loopback prints a ready connection string with a

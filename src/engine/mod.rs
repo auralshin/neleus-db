@@ -174,6 +174,42 @@ impl Engine {
         Ok(commit)
     }
 
+    /// [`Self::put_document`] for a document the caller already cut, with an
+    /// optional vector per chunk. A head keeps one vector size.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_document_chunks(
+        &self,
+        head: &str,
+        source: &str,
+        original: &[u8],
+        chunks: Vec<Vec<u8>>,
+        embeddings: Option<Vec<Vec<f32>>>,
+        metadata: Option<crate::manifest::ChunkMetadata>,
+        author: &str,
+    ) -> Result<(Hash, CommitHash)> {
+        // The index drops vectors of another size without an error.
+        if let (Some(new), Some(tip)) = (&embeddings, self.db.refs.head_get(head)?) {
+            let stored = self.segment_set(tip)?.iter().find_map(|s| s.vector_dim);
+            let dim = new.first().map_or(0, Vec::len);
+            if stored.is_some_and(|d| d != dim) {
+                return Err(anyhow!(
+                    "bad request: embeddings have {dim} dimensions but head '{head}' stores {}",
+                    stored.unwrap_or(0)
+                ));
+            }
+        }
+        let manifest = self.db.manifest_store.put_doc_manifest_from_chunks(
+            &self.db.blob_store.for_head(head),
+            source.to_string(),
+            original,
+            chunks,
+            embeddings,
+            metadata,
+        )?;
+        let commit = self.commit(head, author, &format!("ingest {source}"), vec![manifest])?;
+        Ok((manifest, commit))
+    }
+
     /// Chunk a document, store blobs + manifest, commit, index. Returns
     /// `(manifest_hash, commit_hash)`.
     pub fn put_document(
@@ -512,16 +548,34 @@ impl Engine {
         let mut inputs = Vec::new();
         for &m in [m].iter() {
             if let Ok(doc) = self.db.manifest_store.get_doc_manifest(m) {
-                let fetched = crate::par::parallel_map(doc.chunks.clone(), |chunk_hash| {
-                    self.read_unless_erased(chunk_hash).map(|opt| {
-                        opt.map(|bytes| ChunkInput {
+                let vectors = doc.embeddings.as_deref().unwrap_or_default();
+                let pairs: Vec<(Hash, Option<Hash>)> = doc
+                    .chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &chunk)| (chunk, vectors.get(i).copied()))
+                    .collect();
+                let fetched = crate::par::parallel_map(
+                    pairs,
+                    |(chunk_hash, vector)| -> Result<Option<ChunkInput>> {
+                        let Some(bytes) = self.read_unless_erased(chunk_hash)? else {
+                            return Ok(None);
+                        };
+                        let embedding = match vector {
+                            Some(h) => self
+                                .read_unless_erased(h)?
+                                .map(|b| parse_embedding(&b))
+                                .transpose()?,
+                            None => None,
+                        };
+                        Ok(Some(ChunkInput {
                             chunk_hash,
                             text: String::from_utf8_lossy(&bytes).to_string(),
-                            embedding: None,
+                            embedding,
                             meta: doc.metadata.clone(),
-                        })
-                    })
-                });
+                        }))
+                    },
+                );
                 for input in fetched {
                     if let Some(ci) = input? {
                         inputs.push(ci);

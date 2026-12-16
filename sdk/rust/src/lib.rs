@@ -140,11 +140,27 @@ fn parse_conn_str(conn: &str) -> Result<(String, Option<String>), Error> {
     Ok((format!("http://{hostport}"), token))
 }
 
+/// Texts in, one vector each out, in order.
+pub type Embed = Box<dyn Fn(&[String]) -> Result<Vec<Vec<f32>>, Error> + Send + Sync>;
+
+// By character, so a chunk never ends inside one.
+fn split(text: &str, size: usize, overlap: usize) -> Result<Vec<String>, Error> {
+    if overlap >= size {
+        return Err(Error::Protocol("overlap must be smaller than chunk_size".into()));
+    }
+    let chars: Vec<char> = text.chars().collect();
+    Ok((0..chars.len().saturating_sub(overlap).max(1))
+        .step_by(size - overlap)
+        .map(|i| chars[i..(i + size).min(chars.len())].iter().collect())
+        .collect())
+}
+
 pub struct Client {
     http: Http,
     client_key: Option<SigningKey<MlDsa65>>,
     server_key: Option<String>,
     verifier: PathBuf,
+    embed: Option<Embed>,
 }
 
 impl Client {
@@ -165,6 +181,16 @@ impl Client {
     /// Check every search's receipt under the server's public key (hex).
     pub fn with_server_key(mut self, public_hex: &str) -> Self {
         self.server_key = Some(public_hex.trim().to_string());
+        self
+    }
+
+    /// With it, `put_document` stores a vector per chunk and `search` embeds
+    /// the query.
+    pub fn with_embedder(
+        mut self,
+        embed: impl Fn(&[String]) -> Result<Vec<Vec<f32>>, Error> + Send + Sync + 'static,
+    ) -> Self {
+        self.embed = Some(Box::new(embed));
         self
     }
 
@@ -189,6 +215,7 @@ impl Client {
             verifier: std::env::var_os("NELEUS_VERIFY")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "neleus-verify".into()),
+            embed: None,
         }
     }
 
@@ -277,6 +304,23 @@ impl Client {
         text: &str,
         opts: DocOpts,
     ) -> Result<serde_json::Value, Error> {
+        if let Some(embed) = &self.embed {
+            // Cut here: the vectors must match the stored chunks.
+            let chunks = split(text, opts.chunk_size.unwrap_or(512), opts.overlap.unwrap_or(64))?;
+            let vectors = embed(&chunks)?;
+            if vectors.len() != chunks.len() {
+                return Err(Error::Protocol("embed returned a different number of vectors than texts".into()));
+            }
+            let chunks: Vec<_> = chunks
+                .iter()
+                .zip(&vectors)
+                .map(|(text, embedding)| json!({"text": text, "embedding": embedding}))
+                .collect();
+            return self.post(
+                "/v1/documents",
+                &json!({"head": head, "source": source, "text": text, "chunks": chunks, "metadata": opts.metadata}),
+            );
+        }
         self.post(
             "/v1/documents",
             &json!({
@@ -297,12 +341,19 @@ impl Client {
     }
 
     pub fn search(&self, at: &str, opts: SearchOpts) -> Result<SearchResult, Error> {
+        let mode = opts.mode.unwrap_or_else(|| "hybrid".into());
+        let embedding = match (&self.embed, &opts.query, opts.embedding) {
+            (Some(embed), Some(query), None) if mode != "semantic" => {
+                embed(std::slice::from_ref(query))?.into_iter().next()
+            }
+            (_, _, given) => given,
+        };
         let mut body = json!({
             "at": at,
             "commit": opts.commit,
-            "mode": opts.mode.unwrap_or_else(|| "hybrid".into()),
+            "mode": mode,
             "query": opts.query,
-            "embedding": opts.embedding,
+            "embedding": embedding,
             "top_k": opts.top_k.unwrap_or(10),
             "filter": opts.filter,
         });

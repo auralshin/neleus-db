@@ -48,7 +48,7 @@ Tenant keys (`auth add-key --tenant acme`):
 
 ### Documents, commits, runs (writer)
 
-- `POST /v1/documents`: `{ head, source, text, chunk_size?, overlap?, metadata? }` -> `{ manifest, commit }`
+- `POST /v1/documents`: `{ head, source, text?, chunks?, chunk_size?, overlap?, metadata? }` -> `{ manifest, commit }`
 - `POST /v1/commits`: `{ head, message, manifests? }` -> `{ commit }`
 - `POST /v1/runs`: see below -> `{ manifest, commit }`
 
@@ -56,6 +56,14 @@ Tenant keys (`auth add-key --tenant acme`):
 `min(64, chunk_size / 2)`, maximum `chunk_size / 2`. `metadata` is
 `{ tenant?, doc_type?, language?, valid_from?, valid_to?, expires_at?, acl?[], subject? }`;
 a tenant key overrides `tenant`.
+
+`documents` with `chunks: [{ text, embedding? }]` stores the caller's own
+chunks instead of cutting `text` (which is then only kept as the original;
+default: the chunks joined). Give every chunk an `embedding` or none. All
+vectors on a head must have the same length; a different length is a 400.
+`chunk_size` and `overlap` do not apply. This is the only route that stores
+vectors, so `vector` and `hybrid` search match only documents ingested this
+way. With 1536-dimension vectors the 8 MiB body limit fits about 400 chunks.
 
 `runs` fields: `head`, `model` (required); `prompt?`, `system_prompt?`,
 `model_parameters?` (object), `inputs?[]`, `outputs?[]`,
