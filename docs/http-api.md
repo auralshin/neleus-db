@@ -1,6 +1,8 @@
 # HTTP API
 
-`neleus-db serve` exposes the engine over HTTP/1.1.
+`neleus-db serve` exposes the engine over HTTP/1.1. A machine-readable
+description is in [openapi.json](openapi.json) (OpenAPI 3.1); a test keeps its
+route list equal to the server's.
 
 ```bash
 neleus-db --db ./db auth add-key --id app --role admin   # token printed once
