@@ -1,0 +1,2117 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "neleus-db HTTP API",
+    "version": "0.5.0",
+    "description": "Routes of `neleus-db serve`. `x-role` is the lowest role allowed (reader < writer < admin); `x-untenanted` routes refuse tenant-scoped keys. Kept in step with the server by a test."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:7117"
+    }
+  ],
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "paths": {
+    "/v1/health": {
+      "get": {
+        "summary": "Liveness and version",
+        "tags": [
+          "health"
+        ],
+        "x-role": "any",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/refs": {
+      "get": {
+        "summary": "List heads and checkpoint tips",
+        "tags": [
+          "health"
+        ],
+        "x-role": "reader",
+        "x-untenanted": true,
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "heads": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "commit": {
+                            "type": "string",
+                            "description": "64-hex BLAKE3 hash"
+                          }
+                        }
+                      }
+                    },
+                    "checkpoints": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "checkpoint": {
+                            "type": "string",
+                            "description": "64-hex BLAKE3 hash"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/blobs": {
+      "post": {
+        "summary": "Store raw bytes",
+        "tags": [
+          "blobs"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "hash": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/blobs/{hash}": {
+      "get": {
+        "summary": "Read a blob",
+        "tags": [
+          "blobs"
+        ],
+        "x-role": "reader",
+        "x-untenanted": true,
+        "parameters": [
+          {
+            "name": "hash",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "64-hex BLAKE3 hash"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/state/get": {
+      "post": {
+        "summary": "State get",
+        "tags": [
+          "state"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string",
+                    "description": "base64"
+                  }
+                },
+                "required": [
+                  "head",
+                  "key"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "root": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    },
+                    "value": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "base64"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/state/set": {
+      "post": {
+        "summary": "State set",
+        "tags": [
+          "state"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string",
+                    "description": "base64"
+                  },
+                  "value": {
+                    "type": "string",
+                    "description": "base64"
+                  }
+                },
+                "required": [
+                  "head",
+                  "key",
+                  "value"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "root": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/state/delete": {
+      "post": {
+        "summary": "State delete",
+        "tags": [
+          "state"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string",
+                    "description": "base64"
+                  }
+                },
+                "required": [
+                  "head",
+                  "key"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "root": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/state/prove": {
+      "post": {
+        "summary": "State prove",
+        "tags": [
+          "state"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "key": {
+                    "type": "string",
+                    "description": "base64"
+                  }
+                },
+                "required": [
+                  "head",
+                  "key"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "root": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    },
+                    "proof_cbor": {
+                      "type": "string",
+                      "description": "base64"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/documents": {
+      "post": {
+        "summary": "Chunk, store, commit and index a document",
+        "tags": [
+          "ingest"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string",
+                    "description": "Required unless `chunks` is given"
+                  },
+                  "chunks": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "text": {
+                          "type": "string"
+                        },
+                        "embedding": {
+                          "type": "array",
+                          "items": {
+                            "type": "number"
+                          }
+                        }
+                      },
+                      "required": [
+                        "text"
+                      ]
+                    },
+                    "description": "Caller-cut chunks; give every chunk an embedding or none"
+                  },
+                  "chunk_size": {
+                    "type": "integer",
+                    "default": 512,
+                    "minimum": 64
+                  },
+                  "overlap": {
+                    "type": "integer"
+                  },
+                  "metadata": {
+                    "$ref": "#/components/schemas/ChunkMetadata"
+                  }
+                },
+                "required": [
+                  "head",
+                  "source"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "manifest": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    },
+                    "commit": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs": {
+      "post": {
+        "summary": "Record a model run",
+        "tags": [
+          "ingest"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Run"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "manifest": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    },
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/commits": {
+      "post": {
+        "summary": "Commit manifests to a head",
+        "tags": [
+          "ingest"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "manifests": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    }
+                  }
+                },
+                "required": [
+                  "head",
+                  "message"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "commit": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/search": {
+      "post": {
+        "summary": "Search; always recorded on `at`",
+        "tags": [
+          "search"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Search"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SignedSearch"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "commit": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    },
+                    "hits": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "chunk": {
+                            "type": "string",
+                            "description": "64-hex BLAKE3 hash"
+                          },
+                          "score": {
+                            "type": "number"
+                          },
+                          "preview": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "audit_manifest": {
+                      "type": "string",
+                      "description": "Hash of the retrieval record"
+                    },
+                    "receipt": {
+                      "$ref": "#/components/schemas/Receipt"
+                    }
+                  },
+                  "required": [
+                    "commit",
+                    "hits",
+                    "audit_manifest"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/proofs/chunk": {
+      "post": {
+        "summary": "Prove a chunk was in the corpus at a commit",
+        "tags": [
+          "search"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "commit": {
+                    "type": "string",
+                    "description": "64-hex BLAKE3 hash"
+                  },
+                  "chunk": {
+                    "type": "string",
+                    "description": "64-hex BLAKE3 hash"
+                  },
+                  "include_content": {
+                    "type": "boolean"
+                  },
+                  "head": {
+                    "type": "string"
+                  },
+                  "anchor_head": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "commit",
+                  "chunk"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "proof_cbor": {
+                      "type": "string",
+                      "description": "base64"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/proofs/verify": {
+      "post": {
+        "summary": "Verify a chunk proof on the server",
+        "tags": [
+          "search"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "proof_cbor": {
+                    "type": "string",
+                    "description": "base64"
+                  }
+                },
+                "required": [
+                  "proof_cbor"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "valid": {
+                      "type": "boolean"
+                    },
+                    "anchor": {
+                      "type": "string"
+                    },
+                    "checkpoint": {
+                      "type": "string"
+                    },
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "valid"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/append": {
+      "post": {
+        "summary": "Append a session turn",
+        "tags": [
+          "sessions"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  },
+                  "content": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "type": "string"
+                  },
+                  "ttl_secs": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "head",
+                  "session_id",
+                  "content"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "seq": {
+                      "type": "integer"
+                    },
+                    "content_hash": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/list": {
+      "post": {
+        "summary": "List a session's turns",
+        "tags": [
+          "sessions"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  },
+                  "at": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "head",
+                  "session_id"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "turns": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "seq": {
+                            "type": "integer"
+                          },
+                          "role": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "created_at": {
+                            "type": "integer"
+                          },
+                          "expires_at": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "content": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/checkpoints": {
+      "post": {
+        "summary": "Append a checkpoint",
+        "tags": [
+          "checkpoints"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "head"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "checkpoint": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/checkpoints/witness": {
+      "post": {
+        "summary": "Latest checkpoint with proofs it extends `since`",
+        "tags": [
+          "checkpoints"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "since": {
+                    "type": "string",
+                    "description": "64-hex BLAKE3 hash"
+                  }
+                },
+                "required": [
+                  "head"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "checkpoint": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    },
+                    "extension": {
+                      "type": "string",
+                      "description": "Hex CBOR"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/checkpoints/cosign": {
+      "post": {
+        "summary": "Store a witness cosignature",
+        "tags": [
+          "checkpoints"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "cosignature": {
+                    "type": "object",
+                    "properties": {
+                      "checkpoint": {
+                        "type": "string",
+                        "description": "64-hex BLAKE3 hash"
+                      },
+                      "time": {
+                        "type": "integer"
+                      },
+                      "public_key": {
+                        "type": "string"
+                      },
+                      "signature": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "checkpoint",
+                      "time",
+                      "public_key",
+                      "signature"
+                    ]
+                  }
+                },
+                "required": [
+                  "head",
+                  "cosignature"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "checkpoint": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pack": {
+      "get": {
+        "summary": "Pack of the whole database",
+        "tags": [
+          "replication"
+        ],
+        "x-role": "admin",
+        "x-untenanted": true,
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Merge a pack, fast-forward only",
+        "tags": [
+          "replication"
+        ],
+        "x-role": "admin",
+        "x-untenanted": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "objects_added": {
+                      "type": "integer"
+                    },
+                    "packs_copied": {
+                      "type": "integer"
+                    },
+                    "refs_updated": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "refs_skipped": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "checkpoints_updated": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/compliance/summary": {
+      "get": {
+        "summary": "Compliance summary per head",
+        "tags": [
+          "audit"
+        ],
+        "x-role": "reader",
+        "x-untenanted": true,
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "generated_at": {
+                      "type": "integer"
+                    },
+                    "heads": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "encryption_enabled": {
+                      "type": "boolean"
+                    },
+                    "retention_min_secs": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/audit/queries": {
+      "post": {
+        "summary": "List retrieval records",
+        "tags": [
+          "audit"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "from": {
+                    "type": "integer"
+                  },
+                  "to": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "head"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "head": {
+                      "type": "string"
+                    },
+                    "from": {
+                      "type": "integer"
+                    },
+                    "to": {
+                      "type": "integer"
+                    },
+                    "records": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/audit/export": {
+      "post": {
+        "summary": "Export an audit bundle",
+        "tags": [
+          "audit"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "from": {
+                    "type": "integer"
+                  },
+                  "to": {
+                    "type": "integer"
+                  },
+                  "anchor": {
+                    "type": "string",
+                    "description": "64-hex BLAKE3 hash"
+                  }
+                },
+                "required": [
+                  "head"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/policy": {
+      "get": {
+        "summary": "Read the policy set",
+        "tags": [
+          "policy"
+        ],
+        "x-role": "reader",
+        "x-untenanted": true,
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "policy": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Replace the policy set",
+        "tags": [
+          "policy"
+        ],
+        "x-role": "admin",
+        "x-untenanted": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "A PolicySet"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "policy": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/policy/evaluate": {
+      "post": {
+        "summary": "Evaluate policies",
+        "tags": [
+          "policy"
+        ],
+        "x-role": "reader",
+        "x-untenanted": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "generated_at": {
+                      "type": "integer"
+                    },
+                    "pass": {
+                      "type": "integer"
+                    },
+                    "warn": {
+                      "type": "integer"
+                    },
+                    "fail": {
+                      "type": "integer"
+                    },
+                    "statuses": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/events": {
+      "get": {
+        "summary": "Read the event log",
+        "tags": [
+          "policy"
+        ],
+        "x-role": "reader",
+        "x-untenanted": true,
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "wait",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "maximum": 30
+            }
+          },
+          {
+            "name": "verify",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "events": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "chain_verified": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "events"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/erasure": {
+      "post": {
+        "summary": "Erase a subject's content",
+        "tags": [
+          "erasure"
+        ],
+        "x-role": "admin",
+        "x-untenanted": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "subject": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "enum": [
+                      "request",
+                      "ttl",
+                      "account-closure"
+                    ]
+                  }
+                },
+                "required": [
+                  "subject"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The erasure record"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List erasure records",
+        "tags": [
+          "erasure"
+        ],
+        "x-role": "reader",
+        "x-untenanted": true,
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "records": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "API token (nlk_...)"
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "hint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "code"
+        ]
+      },
+      "ChunkMetadata": {
+        "type": "object",
+        "properties": {
+          "tenant": {
+            "type": "string"
+          },
+          "doc_type": {
+            "type": "string"
+          },
+          "language": {
+            "type": "string"
+          },
+          "valid_from": {
+            "type": "integer"
+          },
+          "valid_to": {
+            "type": "integer"
+          },
+          "expires_at": {
+            "type": "integer"
+          },
+          "acl": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "subject": {
+            "type": "string"
+          }
+        }
+      },
+      "SearchFilter": {
+        "type": "object",
+        "properties": {
+          "tenant": {
+            "type": "string"
+          },
+          "doc_type": {
+            "type": "string"
+          },
+          "language": {
+            "type": "string"
+          },
+          "acl": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "at": {
+            "type": "integer"
+          }
+        }
+      },
+      "Search": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "Head the search is recorded on"
+          },
+          "commit": {
+            "type": "string",
+            "description": "Past commit in the head's history"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "semantic",
+              "vector",
+              "hybrid"
+            ],
+            "default": "hybrid"
+          },
+          "query": {
+            "type": "string"
+          },
+          "embedding": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "top_k": {
+            "type": "integer",
+            "default": 10,
+            "maximum": 1000
+          },
+          "filter": {
+            "$ref": "#/components/schemas/SearchFilter"
+          }
+        },
+        "required": [
+          "at"
+        ]
+      },
+      "SignedSearch": {
+        "type": "object",
+        "properties": {
+          "request": {
+            "type": "string",
+            "description": "The search JSON as a string, with a nonce of 32+ characters"
+          },
+          "signature": {
+            "type": "string",
+            "description": "Hex ML-DSA-65 signature over request"
+          }
+        },
+        "required": [
+          "request",
+          "signature"
+        ]
+      },
+      "Receipt": {
+        "type": "object",
+        "properties": {
+          "head": {
+            "type": "string"
+          },
+          "record": {
+            "type": "string",
+            "description": "Hex CBOR of the retrieval record"
+          },
+          "key_id": {
+            "type": "string"
+          },
+          "signature": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "head",
+          "record",
+          "key_id",
+          "signature"
+        ]
+      },
+      "Run": {
+        "type": "object",
+        "properties": {
+          "head": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "system_prompt": {
+            "type": "string"
+          },
+          "model_parameters": {
+            "type": "object"
+          },
+          "inputs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "outputs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "retrieved_chunks": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "64-hex BLAKE3 hash"
+            }
+          },
+          "retrievals": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "64-hex BLAKE3 hash"
+            }
+          },
+          "provider": {
+            "type": "string"
+          },
+          "sdk_version": {
+            "type": "string"
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "trace_id": {
+            "type": "string"
+          },
+          "parent_span": {
+            "type": "string",
+            "description": "64-hex BLAKE3 hash"
+          },
+          "delegated_from": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "integer"
+          },
+          "ended_at": {
+            "type": "integer"
+          },
+          "commit": {
+            "type": "boolean",
+            "default": true
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "head",
+          "model"
+        ]
+      }
+    }
+  }
+}

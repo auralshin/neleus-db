@@ -1983,6 +1983,39 @@ mod tests {
         handle.shutdown();
     }
 
+    // Two-way: every route arm is in docs/openapi.json and nothing else is.
+    #[test]
+    fn openapi_lists_exactly_the_served_routes() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = std::fs::read_to_string(root.join("src/server.rs")).unwrap();
+        let mut served = std::collections::BTreeSet::new();
+        for line in source.lines() {
+            let Some(arm) = line.strip_prefix("        (\"") else {
+                continue;
+            };
+            let (Some(method), Some(at)) = (arm.split('"').next(), arm.find("\"/v1/")) else {
+                continue;
+            };
+            let path = arm[at + 1..].split('"').next().unwrap();
+            let path = match path.strip_suffix('/') {
+                Some(prefix) => format!("{prefix}/{{hash}}"),
+                None => path.to_string(),
+            };
+            served.insert(format!("{method} {path}"));
+        }
+        let spec: Value =
+            serde_json::from_slice(&std::fs::read(root.join("docs/openapi.json")).unwrap())
+                .unwrap();
+        let mut described = std::collections::BTreeSet::new();
+        for (path, methods) in spec["paths"].as_object().unwrap() {
+            for method in methods.as_object().unwrap().keys() {
+                described.insert(format!("{} {path}", method.to_uppercase()));
+            }
+        }
+        assert!(served.len() >= 30, "route arms not found: {served:?}");
+        assert_eq!(served, described);
+    }
+
     #[test]
     fn caller_cut_chunks_carry_vectors_into_search_and_proofs() {
         let tmp = TempDir::new().unwrap();

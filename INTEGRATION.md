@@ -24,6 +24,7 @@ front of `serve`.
 | TypeScript / Node 18+ / browser (signed searches: Node 24.6+; local verify: Node) | [`@neleus/client`](sdk/typescript) |
 | Rust, remote DB | [`neleus-client`](sdk/rust) |
 | An MCP client (Claude, Cursor, VS Code agents) | `neleus-db mcp` ([docs/cli.md](docs/cli.md#mcp)) |
+| A generated client, GPT action, API gateway | [docs/openapi.json](docs/openapi.json) |
 | Anything else | the HTTP API |
 
 ## How searches are recorded
