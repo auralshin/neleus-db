@@ -118,6 +118,20 @@ copy-on-write filesystems and SSDs. Encryption at rest does not strengthen
 this: per-blob keys derive from the master key, so deleting a file destroys no
 key, and backups and replicas keep their copies.
 
+## mcp
+
+- `mcp [--head <h>]`: Serve this database to an MCP client over stdio (default head `main`).
+
+Tools: `search` (keywords; recorded like every search, returns `commit` and
+`record`), `add_document`, `prove_chunk` (base64 proof for
+`neleus-verify --chunk-proof`), `session_append`, `session_list`. Calls run as
+principal `mcp` and pass through write policies. The process opens the
+database directly; no `serve` is needed. Client config:
+
+```json
+{ "mcpServers": { "neleus": { "command": "neleus-db", "args": ["--db", "/path/to/db", "mcp"] } } }
+```
+
 ## serve, auth
 
 - `serve`: Start the HTTP server and bundled console.

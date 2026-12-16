@@ -14,7 +14,8 @@ proofs), `src/commit.rs` / `src/manifest.rs` (commits, manifests),
 enforcement), `src/events.rs` (tamper-evident event log), `src/audit.rs`
 (retrieval records, audit bundles), `src/checkpoint.rs` + `src/merkle.rs`
 (checkpoint log with RFC 6962 roots), `src/cas.rs` (content-addressed object
-files), `src/sync.rs` (replication). UI source in `console/`, SDKs in
+files), `src/sync.rs` (replication), `src/mcp.rs` (MCP server over stdio).
+UI source in `console/`, SDKs in
 `sdk/{python,typescript,rust,python-native}`. `tests/adversarial.rs` pins what
 verification detects, including seeded tamper-injection trials.
 

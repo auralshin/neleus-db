@@ -24,6 +24,8 @@ rewritten afterwards.
   are signed with ML-DSA-65 (FIPS 204).
 - HTTP server: `serve` with API keys, reader/writer/admin roles, tenant
   isolation, and a bundled web console.
+- MCP server: `neleus-db mcp` gives MCP clients search, ingest, proofs, and
+  session memory over stdio.
 - Policy engine: rules checked at write time, with a tamper-evident event log.
 - Also: session memory with TTL, subject erasure, encryption at rest,
   replication (`db push` / `db pull`).

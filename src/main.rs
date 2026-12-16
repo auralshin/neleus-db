@@ -131,6 +131,12 @@ enum Commands {
         #[command(subcommand)]
         command: CheckpointCommands,
     },
+    /// Serve this database to an MCP client over stdio (search, add
+    /// document, prove, session memory), all on one head.
+    Mcp {
+        #[arg(long, default_value = "main")]
+        head: String,
+    },
     /// Cosign a `serve` peer's latest checkpoint of a head after checking it
     /// extends the one cosigned last (kept in --state). Run it on a schedule.
     Witness {
@@ -1840,6 +1846,15 @@ fn main() -> Result<()> {
                 )?;
             }
         },
+        Commands::Mcp { head } => {
+            let engine = neleus_db::Engine::open(&db_path)?;
+            neleus_db::mcp::serve(
+                &engine,
+                &head,
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            )?;
+        }
         Commands::Witness {
             url,
             head,
