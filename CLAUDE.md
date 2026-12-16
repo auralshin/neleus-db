@@ -40,10 +40,16 @@ verification detects, including seeded tamper-injection trials.
   differ across tenants and cannot be confirmed from content alone. Proofs
   carry the payload; `ChunkProof::chunk_content` strips the salt.
 - Concurrent recordings on a head group-commit (`engine/recorder.rs`).
-- Audit bundles carry only the latest checkpoint; `--anchor` adds a
-  consistency proof from a retained checkpoint, plus edge records (from the
-  lowest pin up to the window and from the window up to the highest pin) so a
-  window is provably complete. Chunk proofs are one commit plus a state path to the manifest's
+- Each record carries `log_spine`, the Merkle spine over records `0..seq`, so
+  the record log's root follows from any one record. Audit bundles carry the
+  window, one boundary record on each side, and `records_proof` (consistency
+  to the latest checkpoint's pin); `--anchor` adds `anchor_records_proof` and
+  the checkpoint-log consistency proof from a retained checkpoint. Bundles
+  also carry the latest checkpoint's witness cosignatures.
+- Every signature is ML-DSA-65 (FIPS 204): commits, checkpoints, bundles,
+  erasure records, receipts, witness cosignatures. Client-keyed API keys must
+  sign each search; the record stores the request's µ, and a repeated µ in a
+  bundle is rejected as a replay. Chunk proofs are one commit plus a state path to the manifest's
   `__manifests__/` index key; they can carry an inclusion anchor
   (`prove_chunk_anchored`).
 - Tenant-scoped vector queries use the tenant's own graph or an exact scan,

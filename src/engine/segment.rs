@@ -22,7 +22,7 @@ pub const SEGMENT_SCHEMA_VERSION: u32 = 4;
 const HNSW_BUILD_THRESHOLD: usize = EXACT_SCAN_LIMIT + 1;
 
 /// Filters narrower than this skip the graph entirely.
-const EXACT_SCAN_LIMIT: usize = 1024;
+pub(crate) const EXACT_SCAN_LIMIT: usize = 1024;
 
 /// Minimum visible fraction of a segment for graph traversal to be worth it.
 ///
@@ -38,8 +38,8 @@ const GRAPH_MIN_VISIBLE_FRACTION: usize = 2; // i.e. >= 1/2 of the segment
 /// dimensionality f32 traversal is faster than quantize+rerank overhead.
 const SQ8_MIN_DIM: usize = 256;
 
-const BM25_K1: f32 = 1.5;
-const BM25_B: f32 = 0.75;
+pub const BM25_K1: f32 = 1.5;
+pub const BM25_B: f32 = 0.75;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SegmentChunk {
@@ -577,7 +577,7 @@ impl IndexSegment {
                 if df <= 0.0 {
                     return None;
                 }
-                let idf = ((stats.n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
+                let idf = det_ln(f64::from((stats.n_docs - df + 0.5) / (df + 0.5) + 1.0)) as f32;
                 Some((postings, idf, idf * (BM25_K1 + 1.0)))
             })
             .collect();
@@ -877,7 +877,28 @@ impl IndexSegment {
     }
 }
 
-pub(crate) fn tokenize(s: &str) -> Vec<String> {
+/// `ln` from IEEE basic operations only, so BM25 scores are bit-identical on
+/// every OS; libm `ln` may differ in the last place. For normal `x > 0`.
+fn det_ln(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let mut e = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    if m > std::f64::consts::SQRT_2 {
+        m *= 0.5;
+        e += 1;
+    }
+    // ln m = 2 atanh(s) with |s| <= 0.172: 12 odd terms reach f64 precision.
+    let s = (m - 1.0) / (m + 1.0);
+    let s2 = s * s;
+    let (mut term, mut sum) = (s, 0.0);
+    for k in 0..12 {
+        sum += term / f64::from(2 * k + 1);
+        term *= s2;
+    }
+    f64::from(e) * std::f64::consts::LN_2 + 2.0 * sum
+}
+
+pub fn tokenize(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .map(|t| t.to_ascii_lowercase())
@@ -888,6 +909,19 @@ pub(crate) fn tokenize(s: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::hash::hash_typed;
+
+    #[test]
+    fn det_ln_matches_ln() {
+        for i in 0..200_000u32 {
+            let x = 1.0 + f64::from(i) * 0.37;
+            let (a, b) = (det_ln(x), x.ln());
+            assert!(
+                (a - b).abs() <= 4.0 * f64::EPSILON * b.abs().max(1.0),
+                "{x}: {a} vs {b}"
+            );
+            assert_eq!(a as f32, b as f32, "{x}");
+        }
+    }
 
     fn chunk(i: usize, text: &str, meta: Option<ChunkMetadata>) -> ChunkInput {
         ChunkInput {

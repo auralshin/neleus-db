@@ -17,8 +17,12 @@
 
 mod http;
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use ml_dsa::{MlDsa65, Seed, Signer, SigningKey};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -74,6 +78,9 @@ pub struct SearchResult {
     pub commit: String,
     pub hits: Vec<Hit>,
     pub audit_manifest: String,
+    /// Server-signed receipt for the record, when the server has a key.
+    #[serde(default)]
+    pub receipt: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -101,6 +108,16 @@ pub struct SearchOpts {
     pub commit: Option<String>,
 }
 
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    s.len().is_multiple_of(2)
+        .then(|| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect())
+        .flatten()
+}
+
 // neleus://[token@]host[:port] -> (http base url, token); default port 7117.
 fn parse_conn_str(conn: &str) -> Result<(String, Option<String>), Error> {
     let rest = conn.strip_prefix("neleus://").ok_or_else(|| {
@@ -125,13 +142,36 @@ fn parse_conn_str(conn: &str) -> Result<(String, Option<String>), Error> {
 
 pub struct Client {
     http: Http,
+    client_key: Option<SigningKey<MlDsa65>>,
+    server_key: Option<String>,
+    verifier: PathBuf,
 }
 
 impl Client {
     pub fn new(url: &str, token: Option<String>) -> Self {
-        Self {
-            http: Http::new(url, token, Duration::from_secs(600)),
-        }
+        Self::with_timeout(url, token, Duration::from_secs(600))
+    }
+
+    /// Sign every search with the ML-DSA-65 seed file from `neleus-db key generate`.
+    pub fn with_client_key(mut self, seed_file: &Path) -> Result<Self, Error> {
+        let raw = std::fs::read_to_string(seed_file).map_err(|e| Error::Io(e.to_string()))?;
+        let seed: [u8; 32] = from_hex(raw.trim())
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| Error::Protocol("client key must be a 32-byte hex seed".into()))?;
+        self.client_key = Some(SigningKey::from_seed(&Seed::from(seed)));
+        Ok(self)
+    }
+
+    /// Check every search's receipt under the server's public key (hex).
+    pub fn with_server_key(mut self, public_hex: &str) -> Self {
+        self.server_key = Some(public_hex.trim().to_string());
+        self
+    }
+
+    /// The `neleus-verify` binary; default `$NELEUS_VERIFY` or `neleus-verify` on PATH.
+    pub fn with_verifier(mut self, bin: impl Into<PathBuf>) -> Self {
+        self.verifier = bin.into();
+        self
     }
 
     /// Build from a `neleus://[token@]host[:port]` string. `neleuss://` is
@@ -144,7 +184,59 @@ impl Client {
     pub fn with_timeout(url: &str, token: Option<String>, timeout: Duration) -> Self {
         Self {
             http: Http::new(url, token, timeout),
+            client_key: None,
+            server_key: None,
+            verifier: std::env::var_os("NELEUS_VERIFY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "neleus-verify".into()),
         }
+    }
+
+    // Runs `neleus-verify <args> <file holding input> --json`.
+    fn run_verifier(&self, args: &[&str], input: &str) -> Result<serde_json::Value, Error> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let file = std::env::temp_dir().join(format!(
+            "neleus-verify-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&file, input).map_err(|e| Error::Io(e.to_string()))?;
+        let out = Command::new(&self.verifier).args(args).arg(&file).arg("--json").output();
+        let _ = std::fs::remove_file(&file);
+        let out = out.map_err(|e| Error::Io(format!("{}: {e}", self.verifier.display())))?;
+        if out.stdout.is_empty() {
+            return Err(Error::Protocol(String::from_utf8_lossy(&out.stderr).into_owned()));
+        }
+        Ok(serde_json::from_slice(&out.stdout)?)
+    }
+
+    // With a server key, the receipt must verify and name exactly what was served.
+    fn check_receipt(&self, res: SearchResult, signature: Option<&str>) -> Result<SearchResult, Error> {
+        let Some(server) = &self.server_key else {
+            return Ok(res);
+        };
+        let receipt = res.receipt.as_ref().ok_or_else(|| {
+            Error::Protocol("search returned no receipt; start the server with --sign-key".into())
+        })?;
+        let v = self.run_verifier(&["--public-key", server, "--receipt"], &receipt.to_string())?;
+        if v["valid"] != true {
+            return Err(Error::Protocol(format!("receipt: {}", v["error"])));
+        }
+        let recorded: Vec<&str> = v["hits"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|h| h["chunk"].as_str()).collect())
+            .unwrap_or_default();
+        let served: Vec<&str> = res.hits.iter().map(|h| h.chunk.as_str()).collect();
+        if v["record"] != res.audit_manifest.as_str()
+            || v["commit"] != res.commit.as_str()
+            || recorded != served
+            || signature.is_some_and(|s| v["request_signature"] != s)
+        {
+            return Err(Error::Protocol(
+                "the server's receipt does not match what it served".into(),
+            ));
+        }
+        Ok(res)
     }
 
     fn post<T: for<'de> Deserialize<'de>>(&self, path: &str, body: &serde_json::Value) -> Result<T, Error> {
@@ -205,18 +297,26 @@ impl Client {
     }
 
     pub fn search(&self, at: &str, opts: SearchOpts) -> Result<SearchResult, Error> {
-        self.post(
-            "/v1/search",
-            &json!({
-                "at": at,
-                "commit": opts.commit,
-                "mode": opts.mode.unwrap_or_else(|| "hybrid".into()),
-                "query": opts.query,
-                "embedding": opts.embedding,
-                "top_k": opts.top_k.unwrap_or(10),
-                "filter": opts.filter,
-            }),
-        )
+        let mut body = json!({
+            "at": at,
+            "commit": opts.commit,
+            "mode": opts.mode.unwrap_or_else(|| "hybrid".into()),
+            "query": opts.query,
+            "embedding": opts.embedding,
+            "top_k": opts.top_k.unwrap_or(10),
+            "filter": opts.filter,
+        });
+        let Some(key) = &self.client_key else {
+            let res = self.post("/v1/search", &body)?;
+            return self.check_receipt(res, None);
+        };
+        let mut nonce = [0u8; 16];
+        ml_dsa::common::getrandom::fill(&mut nonce).map_err(|e| Error::Io(e.to_string()))?;
+        body["nonce"] = json!(to_hex(&nonce));
+        let request = body.to_string();
+        let signature = to_hex(key.sign(request.as_bytes()).encode().as_slice());
+        let res = self.post("/v1/search", &json!({"request": request, "signature": signature}))?;
+        self.check_receipt(res, Some(&signature))
     }
 
     /// Tenant-scoped keys must name one of their heads and pass `include_content: false`.
@@ -229,8 +329,9 @@ impl Client {
         Ok(v["proof_cbor"].as_str().unwrap_or_default().to_string())
     }
 
+    /// Verify a chunk proof locally with `neleus-verify`.
     pub fn verify(&self, proof_cbor: &str) -> Result<Verdict, Error> {
-        self.post("/v1/proofs/verify", &json!({"proof_cbor": proof_cbor}))
+        Ok(serde_json::from_value(self.run_verifier(&["--chunk-proof"], proof_cbor)?)?)
     }
 
     // ---- sessions ----

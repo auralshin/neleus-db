@@ -51,7 +51,7 @@ pub struct ServerConfig {
     /// injected into the served console, so localhost "just works". Ignored on
     /// remote binds and under `--no-auth`. Default on.
     pub bootstrap: bool,
-    /// ed25519 seed file used to sign audit bundles exported over HTTP. Without
+    /// ML-DSA-65 seed file used to sign audit bundles exported over HTTP. Without
     /// it, bundles carry only the unkeyed integrity footer, which anyone editing
     /// the file can recompute. See the `/v1/audit/export` route.
     pub audit_signing_key: Option<std::path::PathBuf>,
@@ -101,7 +101,7 @@ struct ServerState {
     /// Loopback-only admin token (see [`ServerConfig::bootstrap`]).
     bootstrap_token: Option<String>,
     /// Signs audit bundles exported over HTTP, when configured.
-    audit_signer: Option<crate::signing::Ed25519Signer>,
+    audit_signer: Option<crate::signing::MlDsaSigner>,
     write_lock: Mutex<()>,
 }
 
@@ -135,7 +135,7 @@ pub fn start(mut engine: Engine, config: ServerConfig) -> Result<ServerHandle> {
     // would let an operator run for weeks believing exports were signed.
     let audit_signer = match &config.audit_signing_key {
         Some(path) => Some(
-            crate::signing::Ed25519Signer::from_seed_file(path)
+            crate::signing::MlDsaSigner::from_seed_file(path)
                 .with_context(|| format!("loading audit signing key {}", path.display()))?,
         ),
         None => None,
@@ -144,9 +144,7 @@ pub fn start(mut engine: Engine, config: ServerConfig) -> Result<ServerHandle> {
     // The same key signs every commit the server makes, so commits are
     // attributable offline rather than only by the author string.
     if let Some(path) = &config.audit_signing_key {
-        engine.set_commit_signer(Arc::new(crate::signing::Ed25519Signer::from_seed_file(
-            path,
-        )?));
+        engine.set_commit_signer(Arc::new(crate::signing::MlDsaSigner::from_seed_file(path)?));
     }
 
     let auth_root = if config.no_auth {
@@ -612,6 +610,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
                         key_id: "bootstrap".into(),
                         role: Role::Admin,
                         tenant: None,
+                        client_key: None,
                     }),
                     _ => {
                         return respond(
@@ -887,6 +886,45 @@ fn principal_id(req: &Request) -> Option<String> {
 }
 
 // ---------- routing ----------
+
+/// A search body, and the client's signature on it. Signed bodies are
+/// `{"request": "<exact JSON>", "signature": "<hex>"}`; an API key with a
+/// client key accepts only those.
+fn signed_search(req: &Request) -> Result<(Value, Option<crate::manifest::SignedRequest>)> {
+    let outer = parse_json(&req.body)?;
+    let client_key = req.principal.as_ref().and_then(|p| p.client_key.as_deref());
+    let Some(inner) = outer.get("request").and_then(Value::as_str) else {
+        if client_key.is_some() {
+            bail!("forbidden: this key's searches must be signed");
+        }
+        return Ok((outer, None));
+    };
+    let client =
+        crate::signing::MlDsaVerifier::from_public_hex(client_key.ok_or_else(|| {
+            anyhow!("bad request: no client key is registered for this API key")
+        })?)?;
+    let signature = hex::decode(str_field(&outer, "signature")?)
+        .map_err(|_| anyhow!("bad request: signature is not hex"))?;
+    let mu = client
+        .verify_message(inner.as_bytes(), &signature)
+        .map_err(|e| anyhow!("forbidden: request signature: {e}"))?;
+    let v = parse_json(inner.as_bytes())?;
+    if !v
+        .get("nonce")
+        .and_then(Value::as_str)
+        .is_some_and(|n| n.len() >= 32)
+    {
+        bail!("bad request: a signed search needs a random 'nonce' of at least 32 characters");
+    }
+    Ok((
+        v,
+        Some(crate::manifest::SignedRequest {
+            mu,
+            key_id: client.key_id(),
+            signature,
+        }),
+    ))
+}
 
 fn parse_json(body: &[u8]) -> Result<Value> {
     serde_json::from_slice(body).map_err(|e| anyhow!("bad request: invalid JSON: {e}"))
@@ -1179,6 +1217,12 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
                 system_prompt,
                 model_parameters,
                 retrieved_chunks: hashes("retrieved_chunks")?,
+                retrievals: {
+                    let records = hashes("retrievals")?;
+                    crate::audit::check_retrievals(db, head, &records)
+                        .map_err(|e| anyhow!("bad request: {e}"))?;
+                    records
+                },
                 sdk_version: v
                     .get("sdk_version")
                     .and_then(Value::as_str)
@@ -1262,7 +1306,7 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
 
         ("POST", "/v1/search") => {
             require(req, Role::Reader)?;
-            let v = parse_json(&req.body)?;
+            let (v, request) = signed_search(req)?;
             let at = str_field(&v, "at")?;
             // Every search is recorded on a head, so `at` must name one; a past
             // commit is searched via `commit` and still recorded on `at`.
@@ -1308,14 +1352,19 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
             // write lock: concurrent searches share one record commit, and the
             // commit itself is CAS-safe.
             gate_write(db, req, "search", at)?;
-            let found = engine.search(
+            let found = engine.search_with_request(
                 at,
                 at_commit,
                 search_query,
                 top_k,
                 &filter,
                 principal_id(req).as_deref(),
+                request,
             )?;
+            let receipt = match &state.audit_signer {
+                Some(s) => Some(crate::audit::issue_receipt(db, at, found.record, s)?),
+                None => None,
+            };
             let (commit, hits, audit_manifest) =
                 (found.commit, found.hits, found.record.to_string());
 
@@ -1335,6 +1384,7 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
                     "commit": commit.to_string(),
                     "hits": hits_json,
                     "audit_manifest": audit_manifest,
+                    "receipt": receipt,
                 }),
             ))
         }
@@ -1465,6 +1515,32 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
                 .checkpoints()
                 .create(head, state.audit_signer.as_ref())?;
             Ok(Response::Json(200, json!({"checkpoint": hash.to_string()})))
+        }
+
+        ("POST", "/v1/checkpoints/witness") => {
+            require(req, Role::Reader)?;
+            let v = parse_json(&req.body)?;
+            let head = scope_head(req, str_field(&v, "head")?)?;
+            let since = match v.get("since").and_then(Value::as_str) {
+                None => None,
+                Some(s) => Some(s.parse().map_err(|e| anyhow!("bad request: since: {e}"))?),
+            };
+            let (hash, ext) = crate::witness::extend(db, head, since)?;
+            Ok(Response::Json(
+                200,
+                json!({"checkpoint": hash.to_string(), "extension": hex::encode(crate::canonical::to_cbor(&ext)?)}),
+            ))
+        }
+
+        ("POST", "/v1/checkpoints/cosign") => {
+            require(req, Role::Writer)?;
+            let v = parse_json(&req.body)?;
+            let head = scope_head(req, str_field(&v, "head")?)?;
+            let c: crate::witness::Cosignature =
+                serde_json::from_value(v.get("cosignature").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| anyhow!("bad request: cosignature: {e}"))?;
+            crate::witness::store_cosignature(db, head, &c)?;
+            Ok(Response::Json(200, json!({"checkpoint": c.checkpoint})))
         }
 
         ("GET", "/v1/pack") => {
@@ -1885,6 +1961,46 @@ mod tests {
         assert!(!hits.is_empty());
         assert!(search["audit_manifest"].is_string());
 
+        // The same search, once its record cannot be written, must not serve hits.
+        use std::fs;
+        let ref_path = tmp.path().join("db/refs/records/main");
+        let saved = fs::read(&ref_path).unwrap();
+        fs::remove_file(&ref_path).unwrap();
+        fs::create_dir_all(ref_path.join("blocked")).unwrap();
+        let failed = http_request(
+            &url,
+            "POST",
+            "/v1/search",
+            token,
+            &[("content-type", "application/json")],
+            Some(
+                serde_json::json!({"at": "main", "mode": "semantic", "query": "rust systems"})
+                    .to_string()
+                    .as_bytes(),
+            ),
+        );
+        assert!(failed.is_err(), "search served with a failed record");
+        fs::remove_dir_all(&ref_path).unwrap();
+        fs::write(&ref_path, saved).unwrap();
+
+        // A run may cite the search's record, but not an unrelated hash.
+        let run = |retrievals: Value| {
+            http_request(
+                &url,
+                "POST",
+                "/v1/runs",
+                token,
+                &[("content-type", "application/json")],
+                Some(
+                    json!({"head": "main", "model": "m", "retrievals": retrievals})
+                        .to_string()
+                        .as_bytes(),
+                ),
+            )
+        };
+        assert!(run(json!([search["audit_manifest"]])).is_ok());
+        assert!(run(json!([search["commit"]])).is_err());
+
         // Prove the top hit and verify it server-side.
         let proof = post_json(
             &url,
@@ -2197,6 +2313,186 @@ mod tests {
     }
 
     #[test]
+    fn client_signed_searches_get_receipts_that_reconcile() {
+        use crate::signing::{MlDsaSigner, MlDsaVerifier, generate_keypair_file};
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let admin = add_key(&root, "admin", Role::Admin, None).unwrap();
+        let agent = add_key(&root, "agent", Role::Reader, None).unwrap();
+        let client_key = tmp.path().join("client.key");
+        let client_hex = generate_keypair_file(&client_key).unwrap();
+        crate::auth::set_client_key(&root, "agent", &client_hex).unwrap();
+        let server_key = tmp.path().join("server.key");
+        let server_hex = generate_keypair_file(&server_key).unwrap();
+        let handle = start(
+            Engine::open(&root).unwrap(),
+            ServerConfig {
+                addr: "127.0.0.1:0".into(),
+                allow_remote: false,
+                no_auth: false,
+                cors_origin: None,
+                bootstrap: false,
+                audit_signing_key: Some(server_key),
+            },
+        )
+        .unwrap();
+        let url = format!("http://{}", handle.addr);
+        post_json(
+            &url,
+            "/v1/documents",
+            Some(&admin),
+            json!({"head": "main", "source": "kb", "text": "alpha beta corpus"}),
+        );
+        let search = |body: &Value| {
+            http_request(
+                &url,
+                "POST",
+                "/v1/search",
+                Some(&agent),
+                &[],
+                Some(body.to_string().as_bytes()),
+            )
+            .map(|raw| serde_json::from_slice::<Value>(&raw).unwrap())
+        };
+        let query = json!({"at": "main", "mode": "semantic", "query": "corpus"});
+        assert!(
+            search(&query).is_err(),
+            "unsigned search by a client-keyed API key"
+        );
+
+        let request = json!({
+            "at": "main", "mode": "semantic", "query": "corpus",
+            "nonce": hex::encode([5u8; 16]),
+        })
+        .to_string();
+        let signer = MlDsaSigner::from_seed_file(&client_key).unwrap();
+        let envelope = json!({
+            "request": request,
+            "signature": hex::encode(signer.sign_bytes(request.as_bytes())),
+        });
+        let forged = json!({
+            "request": request.replace("corpus", "alpha"),
+            "signature": envelope["signature"],
+        });
+        assert!(search(&forged).is_err(), "request altered after signing");
+
+        let served = search(&envelope).unwrap();
+        let receipt: crate::audit::Receipt =
+            serde_json::from_value(served["receipt"].clone()).unwrap();
+        let server = MlDsaVerifier::from_public_hex(&server_hex).unwrap();
+        let client = MlDsaVerifier::from_public_hex(&client_hex).unwrap();
+        let (record, qm) = crate::audit::verify_receipt(&receipt, &server).unwrap();
+        assert_eq!(served["audit_manifest"], record.to_string());
+        assert_eq!(qm.hits.len(), served["hits"].as_array().unwrap().len());
+        crate::signing::verify_request(qm.request.as_ref().unwrap(), &client).unwrap();
+
+        let db = Database::open(&root).unwrap();
+        let first = tmp.path().join("first.nelaudit");
+        crate::audit::export(&db, "main", 0, u64::MAX, &first, None).unwrap();
+        let report =
+            crate::audit::reconcile(&first, std::slice::from_ref(&receipt), &server, &[client])
+                .unwrap();
+        assert_eq!((report.not_covered, report.requests_verified), (0, 1));
+
+        // A replayed envelope is served, but its receipt convicts any bundle
+        // that omits it, and a bundle that carries it shows the replay.
+        let replay: crate::audit::Receipt =
+            serde_json::from_value(search(&envelope).unwrap()["receipt"].clone()).unwrap();
+        let err = crate::audit::reconcile(&first, &[receipt, replay], &server, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("dropped a record"), "{err}");
+        let second = tmp.path().join("second.nelaudit");
+        crate::audit::export(&db, "main", 0, u64::MAX, &second, None).unwrap();
+        let err = crate::audit::verify_bundle(&second, None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("replayed"), "{err}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn witnesses_cosign_and_bundles_need_a_quorum() {
+        use crate::signing::{MlDsaSigner, MlDsaVerifier, generate_keypair_file};
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let admin = add_key(&root, "admin", Role::Admin, None).unwrap();
+        let server_key = tmp.path().join("server.key");
+        let server_hex = generate_keypair_file(&server_key).unwrap();
+        let handle = start(
+            Engine::open(&root).unwrap(),
+            ServerConfig {
+                addr: "127.0.0.1:0".into(),
+                audit_signing_key: Some(server_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let url = format!("http://{}", handle.addr);
+        let token = Some(admin.as_str());
+        post_json(
+            &url,
+            "/v1/documents",
+            token,
+            json!({"head": "main", "source": "kb", "text": "alpha beta corpus"}),
+        );
+        let advance = || {
+            post_json(
+                &url,
+                "/v1/search",
+                token,
+                json!({"at": "main", "mode": "semantic", "query": "corpus"}),
+            );
+            post_json(&url, "/v1/checkpoints", token, json!({"head": "main"}));
+        };
+        let server = MlDsaVerifier::from_public_hex(&server_hex).unwrap();
+        let witness = |name: &str| {
+            let key = tmp.path().join(name);
+            let hex = generate_keypair_file(&key).unwrap();
+            (
+                MlDsaSigner::from_seed_file(&key).unwrap(),
+                hex,
+                tmp.path().join(format!("{name}.state")),
+            )
+        };
+        let witnesses = [witness("a.key"), witness("b.key")];
+        let (_, outsider, _) = witness("c.key");
+        // Two rounds: the second must extend what each witness cosigned first.
+        for _ in 0..2 {
+            advance();
+            for (signer, _, state) in &witnesses {
+                crate::witness::witness_round(&url, token, "main", state, signer, Some(&server))
+                    .unwrap();
+            }
+        }
+
+        let db = Database::open(&root).unwrap();
+        let bundle = tmp.path().join("w.nelaudit");
+        crate::audit::export(&db, "main", 0, u64::MAX, &bundle, None).unwrap();
+        crate::audit::verify_bundle(&bundle, None, false).unwrap();
+        let keys = |hexes: &[&str]| -> Vec<MlDsaVerifier> {
+            hexes
+                .iter()
+                .map(|h| MlDsaVerifier::from_public_hex(h).unwrap())
+                .collect()
+        };
+        let both = keys(&[&witnesses[0].1, &witnesses[1].1]);
+        assert_eq!(
+            crate::witness::check_witnesses(&bundle, &both, 2)
+                .unwrap()
+                .len(),
+            2
+        );
+        let err = crate::witness::check_witnesses(&bundle, &keys(&[&witnesses[0].1, &outsider]), 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1 of the 2"), "{err}");
+        handle.shutdown();
+    }
+
+    #[test]
     fn configured_signing_key_makes_http_exports_verifiable() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("db");
@@ -2254,9 +2550,10 @@ mod tests {
 
         let report = crate::audit::verify_bundle(&path, Some(&public_hex), true)
             .expect("a server-signed bundle must verify under require_signature");
+        let key_id = crate::signing::key_id(&hex::decode(&public_hex).unwrap());
         assert_eq!(
             report.bundle_key_id,
-            Some(format!("ed25519:{public_hex}")),
+            Some(key_id.clone()),
             "bundle must name the signing key"
         );
 
@@ -2268,7 +2565,7 @@ mod tests {
 
         // Commits made through the server carry its signature.
         assert!(report.commits_signed > 0, "server commits must be signed");
-        assert_eq!(report.commit_keys, vec![format!("ed25519:{public_hex}")]);
+        assert_eq!(report.commit_keys, vec![key_id]);
 
         // Erasure records are signed with the same key.
         let erased = post_json(

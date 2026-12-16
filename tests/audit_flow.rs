@@ -266,8 +266,8 @@ fn rewritten_record_fields_are_rejected() {
     );
 }
 
-/// A time window is provably complete at both ends: the record before it and
-/// the records linking it to the checkpoint's pin travel with the bundle, and
+/// A time window is provably complete at both ends: the records just outside
+/// it and a log proof to the checkpoint's pin travel with the bundle, and
 /// dropping either is rejected.
 #[test]
 fn window_exports_carry_their_edges() {
@@ -321,21 +321,22 @@ fn window_exports_carry_their_edges() {
         let out = tmp.path().join("w.nelaudit");
         audit::export(engine.db(), "main", from, to, &out, None).unwrap();
         let raw = std::fs::read(&out).unwrap();
-        let has_edge = String::from_utf8_lossy(&raw).contains("edge/");
+        let has_boundary = String::from_utf8_lossy(&raw).contains("boundary/");
         let cut = tmp.path().join("cut.nelaudit");
         rebuild_without(&raw, None, drop, &cut);
-        (has_edge, audit::verify_bundle(&cut, None, false))
+        (has_boundary, audit::verify_bundle(&cut, None, false))
     };
     // Middle window: needs the record before it; the pin is inside it.
     assert!(verify(t1, t1, "").1.is_ok());
-    assert!(verify(t1, t1, "edge/").1.is_err());
-    // Window before the pin: needs the records linking it to the pin.
-    let (has_edge, ok) = verify(t0, t0, "");
-    assert!(has_edge && ok.is_ok());
-    assert!(verify(t0, t0, "edge/").1.is_err());
+    assert!(verify(t1, t1, "boundary/").1.is_err());
+    assert!(verify(t1, t1, "records_proof").1.is_err());
+    // Window before the pin: needs the record after it to end early.
+    let (has_boundary, ok) = verify(t0, t0, "");
+    assert!(has_boundary && ok.is_ok());
+    assert!(verify(t0, t0, "boundary/").1.is_err());
     // Window after the pin: only the record before it.
     assert!(verify(t2, t2, "").1.is_ok());
-    assert!(verify(t2, t2, "edge/").1.is_err());
+    assert!(verify(t2, t2, "boundary/").1.is_err());
 }
 
 /// Re-emit a bundle with `retrievals.jsonl` replaced and `meta.json`'s count
@@ -375,7 +376,7 @@ fn rebuild_without(raw: &[u8], records: Option<(&str, usize)>, drop: &str, out: 
     }
     let mut buf = Vec::new();
     buf.extend_from_slice(b"NELAUDIT");
-    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&4u32.to_le_bytes());
     buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for (name, data) in &entries {
         buf.extend_from_slice(&(name.len() as u32).to_le_bytes());

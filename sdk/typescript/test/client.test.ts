@@ -10,18 +10,23 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "../dist/index.js";
 
 const BIN = process.env.NELEUS_BIN ?? join(import.meta.dirname, "../../../target/release/neleus-db");
-const available = existsSync(BIN);
+process.env.NELEUS_VERIFY ??= join(BIN, "../neleus-verify");
+const available = existsSync(BIN) && existsSync(process.env.NELEUS_VERIFY);
 
 let server: ChildProcess | undefined;
 let url = "";
 let token = "";
 let dbDir = "";
+let agentToken = "";
+let clientKey = "";
+let serverKey = "";
+let clientPub = "";
 
 before(async () => {
   if (!available) return;
@@ -30,10 +35,21 @@ before(async () => {
   run(["--db", db, "db", "init", db]);
   const out = run(["--db", db, "--json", "auth", "add-key", "--id", "ts", "--role", "admin"]);
   token = JSON.parse(out).token;
+  const keyFile = (name: string) => {
+    const file = join(dbDir, name);
+    return { file, pub: JSON.parse(run(["--db", db, "--json", "key", "generate", "--out", file])).public_key };
+  };
+  const client = keyFile("client.key");
+  clientKey = readFileSync(client.file, "utf8").trim();
+  clientPub = client.pub;
+  const signing = keyFile("server.key");
+  serverKey = signing.pub;
+  const agent = run(["--db", db, "--json", "auth", "add-key", "--id", "agent", "--role", "reader", "--client-key", client.pub]);
+  agentToken = JSON.parse(agent).token;
 
   const port = 7300 + Math.floor(Math.random() * 400);
   url = `http://127.0.0.1:${port}`;
-  server = spawn(BIN, ["--db", db, "serve", "--addr", `127.0.0.1:${port}`], { stdio: "ignore" });
+  server = spawn(BIN, ["--db", db, "serve", "--addr", `127.0.0.1:${port}`, "--sign-key", signing.file], { stdio: "ignore" });
   await waitFor(async () => {
     try {
       await new Client(url, { token }).health();
@@ -80,6 +96,19 @@ maybe("ingest, search, prove, verify", async () => {
   const verdict = await c.verify(proof);
   assert.equal(verdict.valid, true);
   assert.equal(verdict.anchor, "doc");
+});
+
+maybe("signed searches return receipts that verify", async () => {
+  const c = new Client(url, { token });
+  await c.putDocument("main", "kb.md", "Signed requests make the client a second writer.");
+  const agent = new Client(url, { token: agentToken, clientKey, serverKey });
+  const res = await agent.search("main", { query: "second writer", mode: "semantic" });
+  assert.ok(res.hits.length > 0);
+  assert.ok(res.receipt);
+  // The agent's key requires signatures, so an unsigned search is refused.
+  await assert.rejects(new Client(url, { token: agentToken }).search("main", { query: "writer" }));
+  // A receipt checked under the wrong key is rejected.
+  await assert.rejects(new Client(url, { token, serverKey: clientPub }).search("main", { query: "writer" }));
 });
 
 maybe("audit export bundle", async () => {

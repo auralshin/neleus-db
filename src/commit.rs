@@ -17,6 +17,9 @@ pub type CommitHash = Hash;
 pub struct CommitSignature {
     pub scheme: String,
     pub key_id: Option<String>,
+    #[serde(with = "serde_bytes")]
+    pub public_key: Vec<u8>,
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
 }
 
@@ -389,6 +392,7 @@ mod tests {
             Ok(CommitSignature {
                 scheme: "hash-echo".into(),
                 key_id: Some("k1".into()),
+                public_key: vec![],
                 signature: payload_hash.as_bytes().to_vec(),
             })
         }
@@ -506,6 +510,7 @@ mod tests {
             signature: Some(CommitSignature {
                 scheme: "hash-echo".into(),
                 key_id: Some("k1".into()),
+                public_key: vec![],
                 signature: hash_typed(b"other:", b"x").as_bytes().to_vec(),
             }),
             payload_hash: Some(hash_typed(b"other:", b"x")),

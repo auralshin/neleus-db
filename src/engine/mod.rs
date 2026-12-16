@@ -26,7 +26,7 @@ use crate::commit::CommitHash;
 use crate::db::Database;
 use crate::encryption::EncryptionRuntime;
 use crate::hash::{Hash, hash_typed};
-use crate::manifest::{QueryHit, QueryManifest};
+use crate::manifest::{QueryHit, QueryManifest, SearchParams, SignedRequest};
 
 pub use segment::{ChunkInput, IndexSegment, SearchFilter, SegmentHit};
 pub use writer::WriteCoalescer;
@@ -42,6 +42,10 @@ const MAX_CHAIN_WALK: usize = 10_000;
 
 /// RRF constant (standard value from the literature).
 const RRF_K: f32 = 60.0;
+/// Per-segment candidates per requested hit, before the cross-segment merge.
+const SEGMENT_FETCH: usize = 2;
+/// Candidates per requested hit fetched from each modality before fusion.
+const FUSION_FETCH: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SegmentSetManifest {
@@ -114,6 +118,14 @@ impl Engine {
             heads: RwLock::new(HashMap::new()),
             index_gate: RwLock::new(()),
             recorder: recorder::Recorder::default(),
+        }
+    }
+
+    /// Engine whose index lives at `index_root`, e.g. a scratch rebuild.
+    pub fn with_index_root(db: Database, index_root: PathBuf) -> Self {
+        Self {
+            index_root,
+            ..Self::new(db)
         }
     }
 
@@ -620,6 +632,21 @@ impl Engine {
         filter: &SearchFilter,
         principal: Option<&str>,
     ) -> Result<Searched> {
+        self.search_with_request(head, at, query, top_k, filter, principal, None)
+    }
+
+    /// [`Self::search`], recording the client's signature on the request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_request(
+        &self,
+        head: &str,
+        at: Option<CommitHash>,
+        query: SearchQuery<'_>,
+        top_k: usize,
+        filter: &SearchFilter,
+        principal: Option<&str>,
+        request: Option<SignedRequest>,
+    ) -> Result<Searched> {
         if head.len() == 64 && head.parse::<Hash>().is_ok() {
             return Err(anyhow!(
                 "search must name a head to record on; pass a commit hash as `at`"
@@ -654,8 +681,19 @@ impl Engine {
                 self.search_hybrid_unrecorded(commit, text, embedding, top_k, filter)?,
             ),
         };
-        let record = self.record_query_at_head(
-            head, commit, mode, text, embedding, top_k, filter, principal, &hits,
+        let record = self.record_at_head(
+            head,
+            recorder::Record {
+                commit,
+                mode: mode.to_string(),
+                query_text: text.map(str::to_string),
+                embedding: embedding.map(<[f32]>::to_vec),
+                top_k,
+                filter: filter.clone(),
+                principal: principal.map(str::to_string),
+                hits: hits.clone(),
+                request,
+            },
         )?;
         Ok(Searched {
             commit,
@@ -674,7 +712,7 @@ impl Engine {
         filter: &SearchFilter,
     ) -> Result<Vec<EngineHit>> {
         let segments = self.segment_set(commit)?;
-        let fetch = top_k.saturating_mul(2).max(top_k);
+        let fetch = top_k.saturating_mul(SEGMENT_FETCH).max(top_k);
         // One corpus for every segment. Scored per segment, idf is computed
         // against however many documents that delta happens to hold, and
         // `merge_hits` then sorts numbers from different scales against each
@@ -705,7 +743,7 @@ impl Engine {
         filter: &SearchFilter,
     ) -> Result<Vec<EngineHit>> {
         let segments = self.segment_set(commit)?;
-        let fetch = top_k.saturating_mul(2).max(top_k);
+        let fetch = top_k.saturating_mul(SEGMENT_FETCH).max(top_k);
         let per_segment = segments
             .into_iter()
             .map(|seg| {
@@ -731,7 +769,7 @@ impl Engine {
                 "hybrid search needs a query, an embedding, or both"
             ));
         }
-        let fetch = top_k.saturating_mul(4).max(top_k);
+        let fetch = top_k.saturating_mul(FUSION_FETCH).max(top_k);
         // Index once, then run both modalities concurrently: reads over
         // immutable segments, so hybrid pays max(bm25, vector) not the sum.
         // Scoped so the read gate releases before the per-modality segment_set
@@ -837,7 +875,12 @@ impl Engine {
             filter: filter.clone(),
             principal: principal.map(str::to_string),
             hits: hits.to_vec(),
+            request: None,
         };
+        self.record_at_head(head, record)
+    }
+
+    fn record_at_head(&self, head: &str, record: recorder::Record) -> Result<Hash> {
         self.recorder
             .record(head, record, |batch| self.commit_records(head, batch))
     }
@@ -853,16 +896,37 @@ impl Engine {
             self.db.root.join(".audit.lock"),
             std::time::Duration::from_secs(10),
         )?;
-        let mut tip = crate::audit::query_tip(&self.db, head)?;
+        // Tip as (hash, seq, time, spine over records 0..=seq).
+        let mut tip = match crate::audit::tip_record(&self.db, head)? {
+            Some((h, qm)) => Some((
+                h,
+                qm.seq,
+                qm.executed_at,
+                crate::audit::spine_after(h, &qm)?,
+            )),
+            None => None,
+        };
         let blobs = self.db.blob_store.for_head(head);
         let mut manifests = Vec::with_capacity(batch.len());
         for r in batch {
             // Times never go backwards along the chain, so a time window
             // is a contiguous run of sequence numbers.
-            let (prev, seq, at) = match tip {
-                Some((h, seq, at)) => (Some(h), seq + 1, now_unix()?.max(at)),
-                None => (None, 0, now_unix()?),
+            let link = match tip.take() {
+                Some((h, seq, at, spine)) => ChainLink {
+                    seq: seq + 1,
+                    prev: Some(h),
+                    executed_at: now_unix()?.max(at),
+                    log_spine: spine,
+                },
+                None => ChainLink {
+                    seq: 0,
+                    prev: None,
+                    executed_at: now_unix()?,
+                    log_spine: Vec::new(),
+                },
             };
+            let (seq, at) = (link.seq, link.executed_at);
+            let spine = link.log_spine.clone();
             let m = self.build_query_manifest(
                 &blobs,
                 r.commit,
@@ -873,14 +937,18 @@ impl Engine {
                 &r.filter,
                 r.principal.as_deref(),
                 &r.hits,
-                seq,
-                prev,
-                at,
+                link,
+                r.request.clone(),
             )?;
-            tip = Some((m, seq, at));
+            let spine = crate::merkle::spine_append(
+                &spine,
+                usize::try_from(seq)?,
+                crate::audit::record_leaf(m),
+            );
+            tip = Some((m, seq, at, spine));
             manifests.push(m);
         }
-        if let Some((last, _, _)) = tip {
+        if let Some((last, ..)) = tip {
             self.db.refs.record_set(head, last)?;
         }
         Ok(manifests)
@@ -911,9 +979,13 @@ impl Engine {
             filter,
             principal,
             hits,
-            0,
+            ChainLink {
+                seq: 0,
+                prev: None,
+                executed_at: now_unix()?,
+                log_spine: Vec::new(),
+            },
             None,
-            now_unix()?,
         )
     }
 
@@ -929,9 +1001,8 @@ impl Engine {
         filter: &SearchFilter,
         principal: Option<&str>,
         hits: &[EngineHit],
-        seq: u64,
-        prev: Option<Hash>,
-        executed_at: u64,
+        link: ChainLink,
+        request: Option<SignedRequest>,
     ) -> Result<Hash> {
         let query_text = match query_text {
             Some(q) => Some(blobs.put(q.as_bytes())?),
@@ -955,18 +1026,50 @@ impl Engine {
             top_k: top_k as u32,
             filters,
             principal: principal.map(str::to_string),
-            executed_at,
+            executed_at: link.executed_at,
             hits: hits
                 .iter()
                 .map(|h| QueryHit {
                     chunk: h.chunk_hash,
-                    score_micro: (h.score as f64 * 1_000_000.0).round() as i64,
+                    score_micro: score_micro(h.score),
                 })
                 .collect(),
-            seq,
-            prev,
+            seq: link.seq,
+            prev: link.prev,
+            params: search_params(mode, top_k),
+            log_spine: link.log_spine,
+            request,
         };
         self.db.manifest_store.put_manifest(&manifest)
+    }
+}
+
+/// Where a record sits in its head's chain.
+struct ChainLink {
+    seq: u64,
+    prev: Option<Hash>,
+    executed_at: u64,
+    log_spine: Vec<Hash>,
+}
+
+/// Settings `mode` searches with at `top_k`, as recorded for replay.
+/// A score as recorded: millionths, rounded.
+pub(crate) fn score_micro(score: f32) -> i64 {
+    (f64::from(score) * 1_000_000.0).round() as i64
+}
+
+pub(crate) fn search_params(mode: &str, top_k: usize) -> SearchParams {
+    let per_hit = if mode == "hybrid" {
+        FUSION_FETCH
+    } else {
+        SEGMENT_FETCH
+    };
+    SearchParams {
+        engine: env!("CARGO_PKG_VERSION").to_string(),
+        fetch: u32::try_from(top_k.saturating_mul(per_hit).max(top_k)).unwrap_or(u32::MAX),
+        ef: vector::EF_SEARCH as u32,
+        rrf_k: RRF_K as u32,
+        exact_scan_limit: segment::EXACT_SCAN_LIMIT as u32,
     }
 }
 
@@ -1092,6 +1195,40 @@ mod tests {
             .unwrap();
         db.create_commit_at_head(head, "agent", "ingest", vec![doc])
             .unwrap()
+    }
+
+    /// Replay audits rebuild the index from scratch; the rebuild must equal
+    /// the index served as commits arrived, merges included.
+    #[test]
+    fn rebuilt_index_matches_the_served_one() {
+        let (tmp, db) = test_db();
+        let root = db.root.clone();
+        let engine = Engine::new(db);
+        let f = SearchFilter::default();
+        let mut tip = None;
+        for i in 0..2 * MERGE_THRESHOLD + 3 {
+            let text = format!("document {i} about topic{} and shared words", i % 3);
+            let c = commit_doc(engine.db(), "main", text.as_bytes(), None);
+            engine
+                .search_semantic_unrecorded(c, "topic1", 5, &f)
+                .unwrap();
+            tip = Some(c);
+        }
+        let tip = tip.unwrap();
+        let fresh =
+            Engine::with_index_root(Database::open(&root).unwrap(), tmp.path().join("rebuilt"));
+        let scores = |e: &Engine| -> Vec<(Hash, u32)> {
+            e.search_semantic_unrecorded(tip, "topic1 shared", 10, &f)
+                .unwrap()
+                .iter()
+                .map(|h| (h.chunk_hash, h.score.to_bits()))
+                .collect()
+        };
+        assert_eq!(scores(&fresh), scores(&engine));
+        assert_eq!(
+            fresh.read_head(tip).unwrap(),
+            engine.read_head(tip).unwrap()
+        );
     }
 
     #[test]
@@ -1379,5 +1516,31 @@ mod tests {
         assert_eq!(manifest.commit, commit);
         assert_eq!(manifest.hits.len(), hits.len());
         assert_eq!(manifest.principal.as_deref(), Some("key:test"));
+    }
+
+    #[test]
+    fn search_returns_no_hits_when_its_record_fails() {
+        let (_tmp, db) = test_db();
+        let commit = commit_doc(&db, "main", b"auditable content", None);
+        // A directory where the record ref belongs makes recording fail.
+        fs::create_dir_all(db.root.join("refs/records/main/blocked")).unwrap();
+        let engine = Engine::new(db);
+        let f = SearchFilter::default();
+        let hits = engine
+            .search_semantic_unrecorded(commit, "auditable", 5, &f)
+            .unwrap();
+        assert!(!hits.is_empty());
+        let served = engine.search(
+            "main",
+            None,
+            SearchQuery::Semantic("auditable"),
+            5,
+            &f,
+            None,
+        );
+        assert!(
+            served.is_err(),
+            "a search whose record failed returned hits"
+        );
     }
 }

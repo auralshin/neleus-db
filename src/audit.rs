@@ -8,18 +8,18 @@
 //! magic "NELAUDIT" | u32 version | u32 entry_count
 //! per entry: u32 name_len | name | u64 data_len | data
 //! footer: 32-byte BLAKE3 over everything above
-//! optional trailer: "SIG1" | u32 key_id_len | key_id | 64-byte ed25519 sig
-//!                   (signature over the footer hash)
+//! optional trailer: "SIG1" | u32 key_id_len | key_id | 3309-byte ML-DSA-65
+//!                   signature over the footer hash
 //! ```
 //!
 //! Entries: `meta.json`, `summary.txt`, `retrievals.jsonl`,
 //! `objects/<hash>` (canonical commit + manifest bytes),
 //! `checkpoints/<hash>` (the latest checkpoint; its Merkle root covers the
-//! rest), `pinned/<hash>` (the retrieval record it pins), `edge/<hash>`
-//! (every record from the lowest pin up to the window and from the window up
-//! to the highest pin, so the window is provably complete), and for an
-//! anchored export
-//! `anchor/<hash>` + `anchor_proof` (consistency from the anchor).
+//! rest), `pinned/<hash>` (the retrieval record it pins), `boundary/<hash>`
+//! (the records just before and after the window), `records_proof`
+//! (consistency between the window's record log and the pinned one), and for
+//! an anchored export `anchor/<hash>` + `anchor_proof` (consistency from the
+//! anchor) + `anchor_records_proof`.
 //!
 //! The verifier needs no database and makes no network calls: every claim in
 //! the bundle is re-derived from the carried bytes by hash equations.
@@ -40,17 +40,22 @@ use crate::commit::{COMMIT_TAG, Commit};
 use crate::db::Database;
 use crate::hash::{Hash, hash_typed};
 use crate::manifest::{MANIFEST_TAG, QueryManifest};
-use crate::merkle::{ConsistencyProof, MerkleLeaf, MerkleProof, prove_inclusion};
-use crate::signing::{Ed25519Signer, Ed25519Verifier, sign_raw};
+use crate::merkle::{
+    ConsistencyProof, MerkleLeaf, MerkleProof, prove_consistency, prove_inclusion, root_from_spine,
+    spine_append, verify_consistency,
+};
+use crate::signing::{MlDsaSigner, MlDsaVerifier, SIGNATURE_LEN};
 
 const BUNDLE_MAGIC: &[u8; 8] = b"NELAUDIT";
-const BUNDLE_VERSION: u32 = 3;
+const BUNDLE_VERSION: u32 = 4;
 const SIG_MAGIC: &[u8; 4] = b"SIG1";
 const CHECKPOINT_TAG: &[u8] = b"checkpoint:";
+const RECORD_LEAF_TAG: &[u8] = b"record_leaf:";
+const RECEIPT_TAG: &[u8] = b"receipt:";
 const MAX_WALK: usize = 1_000_000;
 
 /// Decoded bundle: named entries, integrity footer, optional (key_id, sig).
-type DecodedBundle = (
+pub(crate) type DecodedBundle = (
     HashMap<String, Vec<u8>>,
     [u8; 32],
     Option<(String, Vec<u8>)>,
@@ -131,25 +136,213 @@ pub struct VerifyReport {
 
 /// QueryManifest decode pinned by canonical round-trip, so other manifest
 /// kinds cannot be misread as audit records.
-fn decode_query_manifest(bytes: &[u8]) -> Option<QueryManifest> {
+pub(crate) fn decode_query_manifest(bytes: &[u8]) -> Option<QueryManifest> {
     let qm: QueryManifest = from_cbor(bytes).ok()?;
     (to_cbor(&qm).ok()? == bytes).then_some(qm)
+}
+
+/// Newest retrieval record on `head` and its manifest.
+pub fn tip_record(db: &Database, head: &str) -> Result<Option<(Hash, QueryManifest)>> {
+    let Some(tip) = db.refs.record_get(head)? else {
+        return Ok(None);
+    };
+    let qm = decode_query_manifest(&db.manifest_store.raw_manifest_bytes(tip)?)
+        .ok_or_else(|| anyhow!("record ref for '{head}' names a non-QueryManifest {tip}"))?;
+    Ok(Some((tip, qm)))
 }
 
 /// Newest retrieval record on `head`: its hash, sequence number, and time.
 /// The record ref is the chain's only pointer, so it cannot disagree with a
 /// durable record.
 pub fn query_tip(db: &Database, head: &str) -> Result<Option<(Hash, u64, u64)>> {
-    let Some(tip) = db.refs.record_get(head)? else {
-        return Ok(None);
+    Ok(tip_record(db, head)?.map(|(h, qm)| (h, qm.seq, qm.executed_at)))
+}
+
+/// Check that each hash names a record on `head`'s retrieval chain, before a
+/// run cites it.
+pub fn check_retrievals(db: &Database, head: &str, records: &[Hash]) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let (tip, tip_qm) =
+        tip_record(db, head)?.ok_or_else(|| anyhow!("head '{head}' has no retrieval records"))?;
+    for &r in records {
+        let target = decode_query_manifest(&db.manifest_store.raw_manifest_bytes(r)?)
+            .ok_or_else(|| anyhow!("{r} is not a retrieval record"))?;
+        let (mut cur, mut qm) = (tip, tip_qm.clone());
+        while qm.seq > target.seq {
+            let Some(p) = qm.prev else { break };
+            qm = decode_query_manifest(&db.manifest_store.raw_manifest_bytes(p)?)
+                .ok_or_else(|| anyhow!("record chain of '{head}' reaches non-QueryManifest {p}"))?;
+            cur = p;
+        }
+        if cur != r {
+            bail!("{r} is not on head '{head}''s retrieval chain");
+        }
+    }
+    Ok(())
+}
+
+/// Server-signed statement that `record` is on `head`'s retrieval chain,
+/// returned with each search for the client to keep.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Receipt {
+    pub head: String,
+    /// Hex of the record's canonical bytes; their hash names the record.
+    pub record: String,
+    pub key_id: String,
+    /// Hex ML-DSA-65 signature over the receipt payload.
+    pub signature: String,
+}
+
+fn receipt_payload(head: &str, record: Hash) -> Result<Hash> {
+    Ok(hash_typed(RECEIPT_TAG, &to_cbor(&(head, record))?))
+}
+
+pub fn issue_receipt(
+    db: &Database,
+    head: &str,
+    record: Hash,
+    signer: &MlDsaSigner,
+) -> Result<Receipt> {
+    let bytes = db.manifest_store.raw_manifest_bytes(record)?;
+    Ok(Receipt {
+        head: head.to_string(),
+        record: hex::encode(bytes),
+        key_id: signer.key_id(),
+        signature: hex::encode(signer.sign_bytes(receipt_payload(head, record)?.as_bytes())),
+    })
+}
+
+/// Check a receipt under the server's key; returns the record it names.
+pub fn verify_receipt(receipt: &Receipt, server: &MlDsaVerifier) -> Result<(Hash, QueryManifest)> {
+    let bytes = hex::decode(&receipt.record).map_err(|_| anyhow!("receipt record is not hex"))?;
+    let record = hash_typed(MANIFEST_TAG, &bytes);
+    let qm = decode_query_manifest(&bytes)
+        .ok_or_else(|| anyhow!("receipt record {record} is not a QueryManifest"))?;
+    if receipt.key_id != server.key_id() {
+        bail!("receipt signed by {}, not the given key", receipt.key_id);
+    }
+    let sig =
+        hex::decode(&receipt.signature).map_err(|_| anyhow!("receipt signature is not hex"))?;
+    server
+        .verify_raw(receipt_payload(&receipt.head, record)?.as_bytes(), &sig)
+        .map_err(|e| anyhow!("receipt for {record}: {e}"))?;
+    Ok((record, qm))
+}
+
+/// What [`reconcile`] checked.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReconcileReport {
+    pub receipts: usize,
+    /// Receipts for another head or dated outside the bundle's window.
+    pub not_covered: usize,
+    pub requests_verified: usize,
+    /// Signed requests whose client key was not given.
+    pub requests_unverified: usize,
+}
+
+/// Check client receipts and request signatures against a bundle that
+/// verified: a receipt dated inside the window must name a record the bundle
+/// carries, and each signed request must verify under its client's key.
+pub fn reconcile(
+    bundle: &Path,
+    receipts: &[Receipt],
+    server: &MlDsaVerifier,
+    clients: &[MlDsaVerifier],
+) -> Result<ReconcileReport> {
+    let (entries, _, _) = read_bundle(bundle)?;
+    let meta: BundleMeta = serde_json::from_slice(
+        entries
+            .get("meta.json")
+            .ok_or_else(|| anyhow!("missing meta.json"))?,
+    )?;
+    let mut report = ReconcileReport {
+        receipts: receipts.len(),
+        not_covered: 0,
+        requests_verified: 0,
+        requests_unverified: 0,
     };
-    let qm = decode_query_manifest(&db.manifest_store.raw_manifest_bytes(tip)?)
-        .ok_or_else(|| anyhow!("record ref for '{head}' names a non-QueryManifest {tip}"))?;
-    Ok(Some((tip, qm.seq, qm.executed_at)))
+    for r in receipts {
+        let (record, qm) = verify_receipt(r, server)?;
+        if r.head != meta.head || qm.executed_at < meta.from || qm.executed_at > meta.to {
+            report.not_covered += 1;
+            continue;
+        }
+        if !entries.contains_key(&format!("objects/{record}")) {
+            bail!(
+                "record {record} (sequence {}) has a server-signed receipt but is missing from \
+                 the bundle: the server dropped a record it signed for",
+                qm.seq
+            );
+        }
+    }
+    for (name, bytes) in &entries {
+        let Some(hex) = name.strip_prefix("objects/") else {
+            continue;
+        };
+        let Some(req) = decode_query_manifest(bytes).and_then(|qm| qm.request) else {
+            continue;
+        };
+        match clients.iter().find(|c| c.key_id() == req.key_id) {
+            Some(c) => {
+                crate::signing::verify_request(&req, c).map_err(|e| {
+                    anyhow!(
+                        "record {hex} was recorded in a client's name without its signature: {e}"
+                    )
+                })?;
+                report.requests_verified += 1;
+            }
+            None => report.requests_unverified += 1,
+        }
+    }
+    Ok(report)
+}
+
+/// Leaf of a head's record log.
+/// `proof` shows `cp`'s commit is the last leaf of its own log.
+pub(crate) fn is_last_in_own_log(cp: &Checkpoint, proof: &MerkleProof) -> bool {
+    u64::try_from(proof.index).ok() == Some(cp.sequence)
+        && u64::try_from(proof.leaf_count).ok() == cp.sequence.checked_add(1)
+        && verify_commit_logged(cp.log_root, cp.commit, proof)
+}
+
+/// The record a checkpoint pins, from bytes that must hash to `t`.
+pub(crate) fn pinned_record(t: Hash, bytes: &[u8]) -> Result<QueryManifest> {
+    if hash_typed(MANIFEST_TAG, bytes) != t {
+        bail!("pinned record {t} bytes do not match its hash");
+    }
+    decode_query_manifest(bytes).ok_or_else(|| anyhow!("pinned object {t} is not a QueryManifest"))
+}
+
+pub fn record_leaf(record: Hash) -> MerkleLeaf {
+    MerkleLeaf::new(RECORD_LEAF_TAG, record.as_bytes())
+}
+
+/// Spine over records `0..=qm.seq`: `record`'s own spine plus its leaf.
+/// Rejects a spine whose width is not the popcount of its leaf count.
+pub fn spine_after(record: Hash, qm: &QueryManifest) -> Result<Vec<Hash>> {
+    let count = usize::try_from(qm.seq)?;
+    if qm.log_spine.len() != count.count_ones() as usize {
+        bail!(
+            "record {record}: log spine does not match sequence {}",
+            qm.seq
+        );
+    }
+    Ok(spine_append(&qm.log_spine, count, record_leaf(record)))
+}
+
+/// Root and size of the record log ending at `record`.
+pub fn log_after(record: Hash, qm: &QueryManifest) -> Result<(Hash, usize)> {
+    let count = usize::try_from(qm.seq)?
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("record {record}: sequence out of range"))?;
+    Ok((root_from_spine(&spine_after(record, qm)?, count), count))
 }
 
 /// Every record on `head`'s chain, newest first.
-fn chain(db: &Database, head: &str) -> Result<Vec<(Hash, QueryManifest)>> {
+/// Records of `head`, newest first.
+pub(crate) fn chain(db: &Database, head: &str) -> Result<Vec<(Hash, QueryManifest)>> {
     let mut out = Vec::new();
     let mut cursor = db.refs.record_get(head)?;
     while let Some(m) = cursor {
@@ -162,6 +355,102 @@ fn chain(db: &Database, head: &str) -> Result<Vec<(Hash, QueryManifest)>> {
         out.push((m, qm));
     }
     Ok(out)
+}
+
+/// What re-running one record's search on a rebuilt index showed.
+#[derive(Debug, Clone, Serialize)]
+pub struct Replay {
+    pub record: String,
+    pub seq: u64,
+    /// `None` when hits and scores match the record.
+    pub mismatch: Option<String>,
+}
+
+/// Rebuild the index from canonical objects in a scratch directory and re-run
+/// each record's search with its recorded query, filter and top-k. A match
+/// shows the record is what this engine version returns for that commit.
+pub fn replay(root: &Path, head: &str, only: Option<Hash>) -> Result<Vec<Replay>> {
+    let db = Database::open(root)?;
+    let mut records = chain(&db, head)?;
+    records.reverse();
+    if let Some(r) = only {
+        records.retain(|(m, _)| *m == r);
+        if records.is_empty() {
+            bail!("record {r} is not on head '{head}''s chain");
+        }
+    }
+    let scratch = root
+        .join("meta")
+        .join(crate::atomic::build_temp_name("replay")?);
+    let engine = crate::engine::Engine::with_index_root(db, scratch.clone());
+    let out = records
+        .iter()
+        .map(|(m, qm)| Replay {
+            record: m.to_string(),
+            seq: qm.seq,
+            mismatch: replay_one(&engine, head, qm)
+                .unwrap_or_else(|e| Some(format!("not replayable: {e}"))),
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&scratch);
+    Ok(out)
+}
+
+fn replay_one(
+    engine: &crate::engine::Engine,
+    head: &str,
+    qm: &QueryManifest,
+) -> Result<Option<String>> {
+    let k = usize::try_from(qm.top_k)?;
+    if qm.params != crate::engine::search_params(&qm.mode, k) {
+        return Ok(Some(format!(
+            "recorded by engine {} with other parameters; not comparable",
+            qm.params.engine
+        )));
+    }
+    let blobs = engine.db().blob_store.for_head(head);
+    let text = qm
+        .query_text
+        .map(|h| Ok::<_, anyhow::Error>(String::from_utf8(blobs.get(h)?)?))
+        .transpose()?;
+    let embedding = qm
+        .query_embedding
+        .map(|h| crate::engine::parse_embedding(&blobs.get(h)?))
+        .transpose()?;
+    let filter: crate::engine::SearchFilter = match &qm.filters {
+        Some(f) => serde_json::from_str(f)?,
+        None => Default::default(),
+    };
+    let hits = match (qm.mode.as_str(), &text, &embedding) {
+        ("semantic", Some(t), _) => engine.search_semantic_unrecorded(qm.commit, t, k, &filter)?,
+        ("vector", _, Some(e)) => engine.search_vector_unrecorded(qm.commit, e, k, &filter)?,
+        ("hybrid", _, _) => engine.search_hybrid_unrecorded(
+            qm.commit,
+            text.as_deref(),
+            embedding.as_deref(),
+            k,
+            &filter,
+        )?,
+        (m, _, _) => bail!("mode '{m}' without its query"),
+    };
+    let got: Vec<(Hash, i64)> = hits
+        .iter()
+        .map(|h| (h.chunk_hash, crate::engine::score_micro(h.score)))
+        .collect();
+    let want: Vec<(Hash, i64)> = qm.hits.iter().map(|h| (h.chunk, h.score_micro)).collect();
+    Ok(
+        (got != want).then(|| match got.iter().zip(&want).position(|(a, b)| a != b) {
+            Some(i) => format!(
+                "hit {i} differs: recorded {:?}, replay {:?}",
+                want[i], got[i]
+            ),
+            None => format!(
+                "recorded {} hits, replay returned {}",
+                want.len(),
+                got.len()
+            ),
+        }),
+    )
 }
 
 fn audit_record(m: Hash, qm: &QueryManifest) -> AuditRecord {
@@ -197,14 +486,14 @@ pub fn collect(db: &Database, head: &str, from: u64, to: u64) -> Result<Vec<Audi
 }
 
 /// Export a self-contained audit bundle for `[from, to]`. With `signer`,
-/// the bundle footer is ed25519-signed.
+/// the bundle footer is ML-DSA-65-signed.
 pub fn export(
     db: &Database,
     head: &str,
     from: u64,
     to: u64,
     out: &Path,
-    signer: Option<&Ed25519Signer>,
+    signer: Option<&MlDsaSigner>,
 ) -> Result<ExportSummary> {
     export_inner(db, head, from, to, out, signer, None)
 }
@@ -217,7 +506,7 @@ pub fn export_anchored(
     from: u64,
     to: u64,
     out: &Path,
-    signer: Option<&Ed25519Signer>,
+    signer: Option<&MlDsaSigner>,
     anchor: Hash,
 ) -> Result<ExportSummary> {
     export_inner(db, head, from, to, out, signer, Some(anchor))
@@ -229,17 +518,33 @@ fn export_inner(
     from: u64,
     to: u64,
     out: &Path,
-    signer: Option<&Ed25519Signer>,
+    signer: Option<&MlDsaSigner>,
     anchor: Option<Hash>,
 ) -> Result<ExportSummary> {
     let tip = db
         .refs
         .head_get(head)?
         .ok_or_else(|| anyhow!("head '{head}' has no commits"))?;
-    let all = chain(db, head)?;
-    let records: Vec<AuditRecord> = all
+    let mut ordered = chain(db, head)?;
+    ordered.reverse();
+    if let Some((i, _)) = ordered
         .iter()
-        .filter(|(_, qm)| qm.executed_at >= from && qm.executed_at <= to)
+        .enumerate()
+        .find(|(i, (_, qm))| qm.seq != *i as u64)
+    {
+        bail!("record chain of '{head}' is not gapless at position {i}");
+    }
+    let leaves: Vec<MerkleLeaf> = ordered.iter().map(|(m, _)| record_leaf(*m)).collect();
+    // Times never decrease along the chain, so the window is one run of seqs.
+    let win_lo = ordered.partition_point(|(_, qm)| qm.executed_at < from);
+    let win_hi = ordered.partition_point(|(_, qm)| qm.executed_at <= to);
+    let win_hi = win_hi.max(win_lo);
+    // One boundary record on each side shows the window was not narrowed.
+    let run_lo = win_lo.saturating_sub(1);
+    let run_hi = (win_hi + 1).min(ordered.len());
+    let records: Vec<AuditRecord> = ordered[win_lo..win_hi]
+        .iter()
+        .rev()
         .map(|(m, qm)| audit_record(*m, qm))
         .collect();
 
@@ -266,13 +571,30 @@ fn export_inner(
         );
     }
 
+    // Size of the record log a checkpoint pins, checked against the chain.
+    let pin_count = |cp: &Checkpoint| -> Result<usize> {
+        let Some(t) = cp.query_tip else {
+            return Ok(0);
+        };
+        let count = ordered.iter().position(|(m, _)| *m == t).ok_or_else(|| {
+            anyhow!("checkpoint pins record {t}, which the chain of '{head}' lacks")
+        })? + 1;
+        Ok(count)
+    };
+    // Consistency between the record log of size `a` and the larger `b`.
+    let records_proof = |a: usize, b: usize| -> Result<Vec<u8>> {
+        let proof = prove_consistency(&leaves[..b], a)
+            .ok_or_else(|| anyhow!("cannot prove record log {a} is a prefix of {b}"))?;
+        to_cbor(&proof)
+    };
+
     // Only the latest checkpoint: its Merkle root commits to every earlier
     // one, and an anchor is tied to it by a consistency proof, not a walk.
     let mut checkpoints: Vec<(String, Vec<u8>)> = Vec::new();
     let mut pinned: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut anchor_entries: Vec<(String, Vec<u8>)> = Vec::new();
     let checkpoint_tip = db.refs.checkpoint_get(head)?;
-    let leaves: Vec<MerkleLeaf> = CheckpointStore::new(db)
+    let cp_leaves: Vec<MerkleLeaf> = CheckpointStore::new(db)
         .logged_commits(head)?
         .into_iter()
         .map(checkpoint_leaf)
@@ -281,25 +603,35 @@ fn export_inner(
     // otherwise the root could describe a log the chain never recorded.
     let self_inclusion = |cp: &Checkpoint| -> Result<Vec<u8>> {
         let index = usize::try_from(cp.sequence)?;
-        let proof = leaves
+        let proof = cp_leaves
             .get(..=index)
             .and_then(|l| prove_inclusion(l, index))
             .ok_or_else(|| anyhow!("checkpoint log shorter than sequence {index}"))?;
         to_cbor(&proof)
     };
-    let mut tip_cp = None;
+    let mut tip_pin = None;
     if let Some(h) = checkpoint_tip {
         let bytes = db.object_store.get_typed_bytes(CHECKPOINT_TAG, h)?;
         let cp: Checkpoint = from_cbor(&bytes)?;
+        let c = pin_count(&cp)?;
         if let Some(t) = cp.query_tip {
             pinned.insert(t.to_string(), db.manifest_store.raw_manifest_bytes(t)?);
+            match run_hi.cmp(&c) {
+                std::cmp::Ordering::Less => {
+                    anchor_entries.push(("records_proof".into(), records_proof(run_hi, c)?))
+                }
+                std::cmp::Ordering::Greater => {
+                    anchor_entries.push(("records_proof".into(), records_proof(c, run_hi)?))
+                }
+                std::cmp::Ordering::Equal => {}
+            }
         }
         anchor_entries.push(("checkpoint_inclusion".into(), self_inclusion(&cp)?));
         checkpoints.push((h.to_string(), bytes));
-        tip_cp = Some(cp);
+        tip_pin = Some((cp, c));
     }
     if let Some(a) = anchor {
-        let tip_cp = tip_cp
+        let (tip_cp, c) = tip_pin
             .as_ref()
             .ok_or_else(|| anyhow!("head '{head}' has no checkpoint to anchor against"))?;
         let bytes = db.object_store.get_typed_bytes(CHECKPOINT_TAG, a)?;
@@ -312,8 +644,12 @@ fn export_inner(
         if acp.head != head || old_root != acp.log_root || new_root != tip_cp.log_root {
             bail!("anchor {a} is not in head '{head}''s checkpoint log");
         }
+        let ca = pin_count(&acp)?;
         if let Some(t) = acp.query_tip {
             pinned.insert(t.to_string(), db.manifest_store.raw_manifest_bytes(t)?);
+            if ca < *c {
+                anchor_entries.push(("anchor_records_proof".into(), records_proof(ca, *c)?));
+            }
         }
         anchor_entries.push(("anchor_inclusion".into(), self_inclusion(&acp)?));
         anchor_entries.push((format!("anchor/{a}"), bytes));
@@ -377,39 +713,20 @@ fn export_inner(
     for (name, bytes) in &pinned {
         entries.push((format!("pinned/{name}"), bytes.clone()));
     }
-    entries.extend(anchor_entries);
-
-    // Edges: records from the lowest pin up to the window and from the window
-    // up to the highest pin tie both ends of the chain to checkpoints, so
-    // neither end can be truncated or re-chained.
-    let pin_seqs: Vec<u64> = pinned
-        .values()
-        .filter_map(|b| decode_query_manifest(b).map(|qm| qm.seq))
-        .collect();
-    let pin_seq = pin_seqs.iter().copied().max();
-    let pin_low = pin_seqs.iter().copied().min();
-    let window_end = all
-        .iter()
-        .filter(|(_, qm)| qm.executed_at <= to)
-        .map(|(_, qm)| qm.seq)
-        .max();
-    let before_seq = all
-        .iter()
-        .filter(|(_, qm)| qm.executed_at < from)
-        .map(|(_, qm)| qm.seq)
-        .max();
-    for (m, qm) in &all {
-        let before = qm.executed_at < from
-            && before_seq.is_some_and(|b| qm.seq >= pin_low.map_or(b, |p| p.min(b)));
-        let link = qm.executed_at > to
-            && pin_seq.is_some_and(|p| qm.seq <= p)
-            && window_end.is_none_or(|e| qm.seq > e);
-        if before || link {
-            entries.push((
-                format!("edge/{m}"),
-                db.manifest_store.raw_manifest_bytes(*m)?,
-            ));
+    if let Some(tip) = checkpoint_tip {
+        for (key, bytes) in crate::witness::cosignatures(db, tip)? {
+            entries.push((format!("cosignatures/{key}"), bytes));
         }
+    }
+    entries.extend(anchor_entries);
+    for (m, _) in ordered[run_lo..win_lo]
+        .iter()
+        .chain(&ordered[win_hi..run_hi])
+    {
+        entries.push((
+            format!("boundary/{m}"),
+            db.manifest_store.raw_manifest_bytes(*m)?,
+        ));
     }
 
     let bundle = build_bundle(&entries, signer);
@@ -431,7 +748,7 @@ pub fn export_bytes(
     head: &str,
     from: u64,
     to: u64,
-    signer: Option<&Ed25519Signer>,
+    signer: Option<&MlDsaSigner>,
     anchor: Option<Hash>,
 ) -> Result<(Vec<u8>, ExportSummary)> {
     // Stage inside the database, not the shared temp dir: a PID-derived name in
@@ -451,7 +768,7 @@ pub fn export_bytes(
     outcome
 }
 
-fn build_bundle(entries: &[(String, Vec<u8>)], signer: Option<&Ed25519Signer>) -> Vec<u8> {
+fn build_bundle(entries: &[(String, Vec<u8>)], signer: Option<&MlDsaSigner>) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(BUNDLE_MAGIC);
     out.extend_from_slice(&BUNDLE_VERSION.to_le_bytes());
@@ -466,8 +783,8 @@ fn build_bundle(entries: &[(String, Vec<u8>)], signer: Option<&Ed25519Signer>) -
     out.extend_from_slice(footer.as_bytes());
 
     if let Some(signer) = signer {
-        let sig = sign_raw(signer, footer.as_bytes());
-        let key_id = format!("ed25519:{}", signer.public_key_hex());
+        let sig = signer.sign_bytes(footer.as_bytes());
+        let key_id = signer.key_id();
         out.extend_from_slice(SIG_MAGIC);
         out.extend_from_slice(&(key_id.len() as u32).to_le_bytes());
         out.extend_from_slice(key_id.as_bytes());
@@ -476,7 +793,7 @@ fn build_bundle(entries: &[(String, Vec<u8>)], signer: Option<&Ed25519Signer>) -
     out
 }
 
-fn read_bundle(path: &Path) -> Result<DecodedBundle> {
+pub(crate) fn read_bundle(path: &Path) -> Result<DecodedBundle> {
     let mut raw = Vec::new();
     File::open(path)
         .with_context(|| format!("opening bundle {}", path.display()))?
@@ -526,7 +843,7 @@ fn read_bundle(path: &Path) -> Result<DecodedBundle> {
         }
         let key_len = u32::from_le_bytes(take(&mut p, 4)?.try_into()?) as usize;
         let key_id = String::from_utf8(take(&mut p, key_len)?.to_vec())?;
-        let sig = take(&mut p, 64)?.to_vec();
+        let sig = take(&mut p, SIGNATURE_LEN)?.to_vec();
         trailer = Some((key_id, sig));
     }
     if p != raw.len() {
@@ -565,11 +882,12 @@ fn verify_inner(
 ) -> Result<VerifyReport> {
     let (entries, footer, trailer) = read_bundle(path)?;
 
-    let verifier = public_key
-        .map(Ed25519Verifier::from_public_hex)
-        .transpose()?;
+    let verifier = public_key.map(MlDsaVerifier::from_public_hex).transpose()?;
     let bundle_key_id = match (&trailer, &verifier) {
         (Some((key_id, sig)), Some(v)) => {
+            if *key_id != v.key_id() {
+                bail!("bundle is signed by {key_id}, not the given key");
+            }
             v.verify_raw(&footer, sig)
                 .map_err(|e| anyhow!("bundle signature: {e}"))?;
             Some(key_id.clone())
@@ -639,6 +957,8 @@ fn verify_inner(
         cursor = c.parents.first().map(|p| p.to_string());
     }
 
+    let mut window: HashMap<String, QueryManifest> = HashMap::new();
+    let mut requests: HashSet<Vec<u8>> = HashSet::new();
     for r in &records {
         if r.executed_at < meta.from || r.executed_at > meta.to {
             bail!("record {} outside declared period", r.manifest);
@@ -672,6 +992,17 @@ fn verify_inner(
         {
             bail!("jsonl record {} disagrees with its manifest", r.manifest);
         }
+        if let Some(req) = &qm.request
+            && !requests.insert(req.mu.clone())
+        {
+            bail!(
+                "record {} repeats a signed request: the request was replayed",
+                r.manifest
+            );
+        }
+        if window.insert(r.manifest.clone(), qm).is_some() {
+            bail!("record {} appears twice in retrievals.jsonl", r.manifest);
+        }
     }
 
     // Export writes manifest bytes only for records inside the window, so a
@@ -691,129 +1022,173 @@ fn verify_inner(
         }
     }
 
-    // Retrieval chain: the window's records plus the edge records around it
-    // must form one contiguous, prev-linked run with non-decreasing times.
-    // The record before the window (or genesis) shows nothing older in the
-    // window was dropped; the pin checks below show nothing newer was.
+    // Retrieval run: the window's records plus at most one boundary record on
+    // each side, contiguous and prev-linked with non-decreasing times.
     struct Link {
-        manifest: String,
-        seq: u64,
-        prev: Option<String>,
-        executed_at: u64,
+        manifest: Hash,
+        qm: QueryManifest,
         in_window: bool,
     }
-    let mut chain: Vec<Link> = records
-        .iter()
-        .map(|r| Link {
-            manifest: r.manifest.clone(),
-            seq: r.seq,
-            prev: r.prev.clone(),
-            executed_at: r.executed_at,
+    let mut run: Vec<Link> = Vec::new();
+    for (m, qm) in window {
+        run.push(Link {
+            manifest: m.parse()?,
+            qm,
             in_window: true,
-        })
-        .collect();
+        });
+    }
     for (name, bytes) in &entries {
-        let Some(hex) = name.strip_prefix("edge/") else {
+        let Some(hex) = name.strip_prefix("boundary/") else {
             continue;
         };
         let claimed: Hash = hex.parse()?;
         if hash_typed(MANIFEST_TAG, bytes) != claimed {
-            bail!("edge record {hex} bytes do not match its hash");
+            bail!("boundary record {hex} bytes do not match its hash");
         }
         let qm = decode_query_manifest(bytes)
-            .ok_or_else(|| anyhow!("edge object {hex} is not a QueryManifest"))?;
+            .ok_or_else(|| anyhow!("boundary object {hex} is not a QueryManifest"))?;
         if qm.executed_at >= meta.from && qm.executed_at <= meta.to {
-            bail!("edge record {hex} lies inside the window but has no line in retrievals.jsonl");
+            bail!(
+                "boundary record {hex} lies inside the window but has no line in retrievals.jsonl"
+            );
         }
-        chain.push(Link {
-            manifest: hex.to_string(),
-            seq: qm.seq,
-            prev: qm.prev.map(|p| p.to_string()),
-            executed_at: qm.executed_at,
+        run.push(Link {
+            manifest: claimed,
+            qm,
             in_window: false,
         });
     }
-    chain.sort_by_key(|l| l.seq);
-    for pair in chain.windows(2) {
+    run.sort_by_key(|l| l.qm.seq);
+    for pair in run.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
-        if b.seq == a.seq {
-            bail!("duplicate retrieval sequence {}", a.seq);
+        if b.qm.seq == a.qm.seq {
+            bail!("duplicate retrieval sequence {}", a.qm.seq);
         }
-        if b.seq != a.seq + 1 {
+        if b.qm.seq != a.qm.seq + 1 {
             bail!(
                 "retrieval chain has a gap between sequence {} and {}: records were withheld \
                  from this bundle",
-                a.seq,
-                b.seq
+                a.qm.seq,
+                b.qm.seq
             );
         }
-        if b.prev.as_deref() != Some(a.manifest.as_str()) {
+        if b.qm.prev != Some(a.manifest) {
             bail!(
                 "retrieval {} does not link to sequence {} ({})",
-                b.seq,
-                a.seq,
+                b.qm.seq,
+                a.qm.seq,
                 a.manifest
             );
         }
-        if b.executed_at < a.executed_at {
-            bail!("retrieval {} is timestamped before its predecessor", b.seq);
+        if b.qm.executed_at < a.qm.executed_at {
+            bail!(
+                "retrieval {} is timestamped before its predecessor",
+                b.qm.seq
+            );
         }
     }
-    if let Some(first) = chain.first() {
-        let genesis = first.seq == 0 && first.prev.is_none();
-        let before_window = !first.in_window && first.executed_at < meta.from;
+    if let Some(first) = run.first() {
+        let genesis = first.qm.seq == 0 && first.qm.prev.is_none();
+        let before_window = !first.in_window && first.qm.executed_at < meta.from;
         if !genesis && !before_window {
             bail!(
                 "retrieval chain starts at sequence {} without the record before the window: \
                  older records in the window may have been withheld",
-                first.seq
+                first.qm.seq
             );
         }
     }
-    let chain_seqs: HashMap<u64, &str> =
-        chain.iter().map(|l| (l.seq, l.manifest.as_str())).collect();
+    let ends_after_window = run
+        .last()
+        .is_some_and(|l| !l.in_window && l.qm.executed_at > meta.to);
 
-    // A carried checkpoint is checked against its own log (its commit is the
-    // last leaf of its root) and its pinned record against the record chain:
-    // gaps only show between records, the pin shows a missing tail.
+    // Replay the run through the record log: each record's spine must be the
+    // log so far, which gives the root of the log the run ends.
+    let mut run_log: Option<(Hash, usize)> = None;
+    if let Some(first) = run.first() {
+        let mut count = usize::try_from(first.qm.seq)?;
+        if first.qm.log_spine.len() != count.count_ones() as usize {
+            bail!(
+                "record {}: log spine does not match its sequence",
+                first.manifest
+            );
+        }
+        let mut spine = first.qm.log_spine.clone();
+        for link in &run {
+            if link.qm.log_spine != spine {
+                bail!(
+                    "record {} carries a log spine that disagrees with the chain",
+                    link.manifest
+                );
+            }
+            spine = spine_append(&spine, count, record_leaf(link.manifest));
+            count += 1;
+        }
+        run_log = Some((root_from_spine(&spine, count), count));
+    }
+
+    // A pin outside the run must keep the chain's times non-decreasing, or a
+    // forged record could sit between it and the window.
+    let pin_in_order = |seq: u64, at: u64| match (run.first(), run.last()) {
+        (Some(f), Some(l)) => {
+            (seq >= f.qm.seq || at <= f.qm.executed_at)
+                && (seq <= l.qm.seq || at >= l.qm.executed_at)
+        }
+        _ => true,
+    };
+    // Record log a carried checkpoint pins, from the pinned record's bytes.
+    let pinned_log = |name: &str, cp: &Checkpoint| -> Result<Option<(Hash, usize)>> {
+        let Some(t) = cp.query_tip else {
+            return Ok(None);
+        };
+        let bytes = entries
+            .get(&format!("pinned/{t}"))
+            .ok_or_else(|| anyhow!("checkpoint {name} pins record {t}, whose bytes are missing"))?;
+        let qm = pinned_record(t, bytes)?;
+        if !pin_in_order(qm.seq, qm.executed_at) {
+            bail!(
+                "checkpoint {name} pins record {} out of time order with the bundle's chain: \
+                 the record chain was truncated or rewritten",
+                qm.seq
+            );
+        }
+        Ok(Some(log_after(t, &qm)?))
+    };
+    // `small` is a prefix of `large`, by equality or a carried proof.
+    let prefix_of = |small: (Hash, usize), large: (Hash, usize), entry: &str| -> Result<bool> {
+        if small.1 == large.1 {
+            return Ok(small.0 == large.0);
+        }
+        let proof: ConsistencyProof = from_cbor(
+            entries
+                .get(entry)
+                .ok_or_else(|| anyhow!("record log proof '{entry}' missing"))?,
+        )?;
+        Ok(proof.old_count == small.1
+            && proof.new_count == large.1
+            && verify_consistency(small.0, large.0, &proof))
+    };
+
+    // A carried checkpoint's commit must be the last leaf of its own log.
     let check_checkpoint = |name: &str, cp: &Checkpoint, inclusion: &str| -> Result<()> {
         let proof: MerkleProof = from_cbor(
             entries
                 .get(inclusion)
                 .ok_or_else(|| anyhow!("checkpoint {name}: log inclusion proof missing"))?,
         )?;
-        if u64::try_from(proof.index).ok() != Some(cp.sequence)
-            || u64::try_from(proof.leaf_count).ok() != cp.sequence.checked_add(1)
-            || !verify_commit_logged(cp.log_root, cp.commit, &proof)
-        {
+        if !is_last_in_own_log(cp, &proof) {
             bail!("checkpoint {name}: its commit is not the last leaf of its log root");
-        }
-        if let Some(t) = cp.query_tip {
-            let bytes = entries.get(&format!("pinned/{t}")).ok_or_else(|| {
-                anyhow!("checkpoint {name} pins record {t}, whose bytes are missing")
-            })?;
-            if hash_typed(MANIFEST_TAG, bytes) != t {
-                bail!("pinned record {t} bytes do not match its hash");
-            }
-            let qm = decode_query_manifest(bytes)
-                .ok_or_else(|| anyhow!("pinned object {t} is not a QueryManifest"))?;
-            // The exporter carries the chain down to the lowest pin, so a pin
-            // the run omits means the chain was cut or rewritten above it.
-            if chain_seqs.get(&qm.seq) != Some(&t.to_string().as_str()) {
-                bail!(
-                    "checkpoint {name} pins retrieval record {t} (sequence {}), which the \
-                     bundle's chain omits: the record chain was truncated or rewritten",
-                    qm.seq
-                );
-            }
         }
         Ok(())
     };
 
-    // Latest checkpoint: hash, own log, pin, signature, and that it pins a
-    // commit inside the exported history.
+    // Latest checkpoint: hash, own log, signature, that it pins a commit
+    // inside the exported history, and that the run agrees with the record
+    // log it pins. A run ending below the pin must end past the window, or
+    // its newest records could have been cut.
     let mut checkpoints_signed = 0usize;
     let mut tip_cp: Option<Checkpoint> = None;
+    let mut tip_pin: Option<(Hash, usize)> = None;
     if let Some(h) = &meta.checkpoint_tip {
         let bytes = entries
             .get(&format!("checkpoints/{h}"))
@@ -830,6 +1205,23 @@ fn verify_inner(
             );
         }
         check_checkpoint(h, &cp, "checkpoint_inclusion")?;
+        tip_pin = pinned_log(h, &cp)?;
+        if let Some(pin) = tip_pin {
+            let Some(run_log) = run_log else {
+                bail!("checkpoint {h} pins a retrieval record, but the bundle carries none");
+            };
+            let agrees = if run_log.1 < pin.1 {
+                ends_after_window && prefix_of(run_log, pin, "records_proof")?
+            } else {
+                prefix_of(pin, run_log, "records_proof")?
+            };
+            if !agrees {
+                bail!(
+                    "checkpoint {h} pins a record log the bundle's chain does not match: \
+                     the record chain was truncated or rewritten"
+                );
+            }
+        }
         if let (Some(sig), Some(v)) = (&cp.signature, &verifier) {
             let payload = cp.payload_hash()?;
             v.verify_raw(payload.as_bytes(), sig)
@@ -839,9 +1231,9 @@ fn verify_inner(
         tip_cp = Some(cp);
     }
 
-    // Anchor: the auditor's retained checkpoint must be a prefix of this log,
-    // and the record it pinned must still be in the chain, so no record at or
-    // below the anchor's pin can be edited and re-chained.
+    // Anchor: the auditor's retained checkpoint must be a prefix of this
+    // checkpoint log, and the record log it pins a prefix of the latest one,
+    // so no record at or below the anchor's pin can be edited and re-chained.
     if let Some(a) = anchor {
         let tip = tip_cp
             .as_ref()
@@ -869,6 +1261,20 @@ fn verify_inner(
             );
         }
         check_checkpoint(&a.to_string(), &acp, "anchor_inclusion")?;
+        if let Some(anchor_pin) = pinned_log(&a.to_string(), &acp)? {
+            let extends = match tip_pin {
+                Some(pin) => {
+                    anchor_pin.1 <= pin.1 && prefix_of(anchor_pin, pin, "anchor_records_proof")?
+                }
+                None => false,
+            };
+            if !extends {
+                bail!(
+                    "anchor {a} pins a record log the bundle's log does not extend: \
+                     records at or below the anchor were rewritten"
+                );
+            }
+        }
     }
 
     Ok(VerifyReport {
@@ -941,6 +1347,44 @@ mod tests {
         }
         let db = Database::open(&root).unwrap();
         (tmp, db, "main".to_string())
+    }
+
+    #[test]
+    fn replay_reproduces_recorded_searches() {
+        let (tmp, db, head) = db_with_audited_queries();
+        let root = tmp.path().join("db");
+        let replays = replay(&root, &head, None).unwrap();
+        assert_eq!(replays.len(), 3);
+        assert!(replays.iter().all(|r| r.mismatch.is_none()), "{replays:?}");
+        assert!(
+            !root
+                .join("meta")
+                .read_dir()
+                .unwrap()
+                .any(|e| { e.unwrap().file_name().to_string_lossy().contains("replay") })
+        );
+
+        // A record whose hits were not what the engine returns is reported.
+        let (m, qm) = chain(&db, &head).unwrap().remove(0);
+        let mut forged = qm.clone();
+        forged.hits[0].score_micro += 1;
+        let engine = Engine::open(&root).unwrap();
+        let why = replay_one(&engine, &head, &forged).unwrap().unwrap();
+        assert!(why.contains("hit 0 differs"), "{m}: {why}");
+    }
+
+    #[test]
+    fn record_spines_give_the_log_root() {
+        let (_tmp, db, head) = db_with_audited_queries();
+        let mut ordered = chain(&db, &head).unwrap();
+        ordered.reverse();
+        let leaves: Vec<MerkleLeaf> = ordered.iter().map(|(m, _)| record_leaf(*m)).collect();
+        for (i, (m, qm)) in ordered.iter().enumerate() {
+            assert_eq!(
+                log_after(*m, qm).unwrap(),
+                (crate::merkle::root(&leaves[..=i]), i + 1)
+            );
+        }
     }
 
     #[test]
@@ -1113,7 +1557,7 @@ mod tests {
         let (tmp, db, head) = db_with_audited_queries();
         let key = tmp.path().join("audit.key");
         let public_hex = generate_keypair_file(&key).unwrap();
-        let signer = Ed25519Signer::from_seed_file(&key).unwrap();
+        let signer = MlDsaSigner::from_seed_file(&key).unwrap();
 
         let out = tmp.path().join("q.nelaudit");
         let summary = export(&db, &head, 0, u64::MAX, &out, Some(&signer)).unwrap();
@@ -1123,7 +1567,7 @@ mod tests {
         let report = verify_bundle(&out, Some(&public_hex), true).unwrap();
         assert_eq!(report.retrievals, 3);
         assert_eq!(report.head, head);
-        assert!(report.bundle_key_id.unwrap().starts_with("ed25519:"));
+        assert!(report.bundle_key_id.unwrap().starts_with("ml-dsa-65:"));
 
         // Wrong key must fail.
         let other = tmp.path().join("other.key");

@@ -8,6 +8,19 @@
 - **Insider rewriting history or dropping records**: detectable through signed
   commits, checkpoints, and offline proofs, if the verifier holds a checkpoint
   hash or public key from outside the database.
+- **Server that drops a search's record**: with `serve --sign-key` each search
+  returns a signed receipt for its record. A client that requires receipts
+  (`server_key` in the SDKs) and keeps them can show a record is missing from
+  a bundle (`neleus-verify --receipts`). A caller with no receipts cannot: an
+  empty log is a valid log.
+- **Server showing auditors different histories**: witnesses cosign each
+  checkpoint after checking it extends the last one they saw
+  (`neleus-db witness`, `neleus-verify --witness ... --quorum <n>`).
+- **Forged or replayed search**: a key added with `--client-key` must sign
+  every search; a bundle with the same signed request twice is rejected.
+- **Quantum attacker**: neleus's own signatures are ML-DSA-65 (FIPS 204) and
+  its proofs are hash-based (BLAKE3). The TLS proxy and the `aws` CLI use
+  whatever their own transport offers.
 - **Abusive client**: body limits (8 MiB JSON), 256 connections, `top_k` ≤ 1000.
 
 ## Encryption at rest
@@ -43,6 +56,8 @@ in front for any real network.
   compared in constant time. Keys reload per request, so revocation is
   immediate.
 - Roles: `reader < writer < admin`.
+- A key added with `--client-key <hex>` must sign each search with that
+  ML-DSA-65 key; its unsigned searches are refused.
 - A tenant key (`--tenant acme`) may only name heads under `acme/`, its
   searches are forced to `tenant=acme`, and its blob uploads are salted in the
   `acme` namespace. It cannot use untenanted routes (raw blob reads, refs,
@@ -62,7 +77,8 @@ See [concepts.md](concepts.md#verifiability) for the mechanisms. Limits:
 
 - Commits are signed only when a signer is set (`commit new --sign-key`,
   `serve --sign-key`, `Engine::set_commit_signer`). Checkpoints are signed only
-  by `checkpoint new --sign-key` or the library, never over HTTP.
+  by `checkpoint new --sign-key`, by `POST /v1/checkpoints` on a server started
+  with `--sign-key`, or by the library.
 - Anyone with write access to the directory can rebuild an unsigned chain (or
   a signed one, if the key sits on the same host), so keep a checkpoint hash
   or public key outside the database.

@@ -90,6 +90,7 @@ fn q10_agent_turn(c: &mut Criterion) {
             system_prompt: None,
             model_parameters: None,
             retrieved_chunks: found.hits.iter().map(|h| h.chunk_hash).collect(),
+            retrievals: vec![found.record],
             sdk_version: None,
             agent_id: Some("agent".into()),
             trace_id: None,

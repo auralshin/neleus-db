@@ -270,7 +270,7 @@ fn q3_q4_auditor(c: &mut Criterion) {
     {
         let key = dir.path().join("audit.key");
         let public = neleus_db::signing::generate_keypair_file(&key).unwrap();
-        let signer = neleus_db::signing::Ed25519Signer::from_seed_file(&key).unwrap();
+        let signer = neleus_db::signing::MlDsaSigner::from_seed_file(&key).unwrap();
         let path = sizes.iter().find(|s| s.0 == 64).unwrap().1.clone();
         let db = Database::open(dir.path().join("db64")).unwrap();
         CheckpointStore::new(&db)

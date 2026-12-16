@@ -6,6 +6,7 @@
 //!
 //! BM25 is scored for nDCG@10 against SQLite FTS5 on the same queries; HNSW
 //! recall@10 is measured against the dataset's exact neighbours across `ef`.
+//! `[proof]` lines estimate a BM25 result proof's size and verify time.
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use neleus_db::engine::SearchFilter;
-use neleus_db::engine::segment::{ChunkInput, IndexSegment};
+use neleus_db::engine::segment::{BM25_B, BM25_K1, ChunkInput, IndexSegment, tokenize};
 use neleus_db::hash::hash_typed;
 
 fn percentile(sorted: &[Duration], p: f64) -> Duration {
@@ -135,6 +136,22 @@ fn beir(dir: &Path, name: &str) {
         .prepare("SELECT rowid FROM t WHERE t MATCH ?1 ORDER BY bm25(t) LIMIT 10")
         .unwrap();
 
+    let mut sizes = Vec::new();
+    let mut verify = Vec::new();
+    for qid in &qids {
+        let (bytes, t) = bm25_proof(&seg, &queries[*qid]);
+        sizes.push(bytes);
+        verify.push(t);
+    }
+    sizes.sort_unstable();
+    let kib = |p: f64| sizes[((sizes.len() - 1) as f64 * p).round() as usize] as f64 / 1024.0;
+    eprintln!(
+        "[proof] {name}: bm25 proof size p50 {:.1} KiB p99 {:.1} KiB; verify {}",
+        kib(0.5),
+        kib(0.99),
+        summary(verify)
+    );
+
     let filter = SearchFilter::default();
     let (mut ours, mut theirs) = (0.0, 0.0);
     let (mut t_ours, mut t_theirs) = (Vec::new(), Vec::new());
@@ -177,6 +194,66 @@ fn beir(dir: &Path, name: &str) {
         summary(t_ours),
         summary(t_theirs)
     );
+}
+
+/// A BM25 result proof as it would be built, if a segment
+/// committed to its lexicon under a Merkle root: per query term, its posting
+/// list as (doc, tf, doc length) entries plus a lexicon path (two neighbour
+/// paths prove a term absent); per top-10 hit, its chunk hash plus a path.
+/// Returns its size and the time to hash every list and path and rescore.
+fn bm25_proof(seg: &IndexSegment, query: &str) -> (usize, Duration) {
+    let depth = |n: usize| (usize::BITS - n.saturating_sub(1).leading_zeros()) as usize;
+    let (lex_depth, doc_depth) = (depth(seg.lexicon.len()), depth(seg.chunks.len()));
+    let mut terms = tokenize(query);
+    terms.sort();
+    terms.dedup();
+    let mut bytes = 16; // n_docs, total_len
+    let mut lists: Vec<(usize, Vec<u8>)> = Vec::new();
+    for t in &terms {
+        let Some(p) = seg.lexicon.get(t) else {
+            bytes += 2 * 32 * lex_depth;
+            continue;
+        };
+        let mut buf = t.as_bytes().to_vec();
+        for (&d, &tf) in p.docs.iter().zip(&p.tfs) {
+            buf.extend_from_slice(&d.to_le_bytes());
+            buf.extend_from_slice(&tf.to_le_bytes());
+            buf.extend_from_slice(&seg.doc_len[d as usize].to_le_bytes());
+        }
+        bytes += buf.len() + 32 * lex_depth;
+        lists.push((t.len(), buf));
+    }
+    bytes += 10 * 32 * (1 + doc_depth);
+
+    let start = Instant::now();
+    let n = seg.chunks.len() as f32;
+    let avg_dl = seg.total_len as f32 / n;
+    let climb = |mut node: neleus_db::hash::Hash, levels: usize| {
+        for _ in 0..levels {
+            node = hash_typed(b"node:", &[node.0, node.0].concat());
+        }
+        node
+    };
+    let mut scores: HashMap<u32, f32> = HashMap::new();
+    for (tlen, buf) in &lists {
+        std::hint::black_box(climb(hash_typed(b"lexicon_leaf:", buf), lex_depth));
+        let entries = &buf[*tlen..];
+        let df = (entries.len() / 12) as f32;
+        let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+        for e in entries.chunks_exact(12) {
+            let word = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+            let (tf, dl) = (word(4) as f32, word(8) as f32);
+            let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avg_dl);
+            *scores.entry(word(0)).or_default() += idf * tf * (BM25_K1 + 1.0) / (tf + norm);
+        }
+    }
+    let mut ranked: Vec<(u32, f32)> = scores.into_iter().collect();
+    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (doc, _) in ranked.iter().take(10) {
+        let leaf = seg.chunks[*doc as usize].chunk_hash;
+        std::hint::black_box(climb(leaf, doc_depth));
+    }
+    (bytes, start.elapsed())
 }
 
 fn matrix<T: Copy>(path: &Path, parse: fn([u8; 4]) -> T) -> (usize, usize, Vec<T>) {

@@ -43,7 +43,7 @@ envelope destroys no key. If chunk content was removed,
 every head's index is rebuilt so the terms and vectors are gone too.
 
 An `ErasureRecord` (subject, blob hashes, reason, method, requester, time,
-optional ed25519 signature) is appended to the event log. The next checkpoint
+optional ML-DSA-65 signature) is appended to the event log. The next checkpoint
 pins it, so a later rewrite of the log is detectable.
 
 ## What stays

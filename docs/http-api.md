@@ -59,7 +59,8 @@ a tenant key overrides `tenant`.
 
 `runs` fields: `head`, `model` (required); `prompt?`, `system_prompt?`,
 `model_parameters?` (object), `inputs?[]`, `outputs?[]`,
-`retrieved_chunks?[]` (hashes), `provider?`, `sdk_version?`, `agent_id?`,
+`retrieved_chunks?[]` (hashes), `retrievals?[]` (record hashes on `head`'s
+chain; others are a 400), `provider?`, `sdk_version?`, `agent_id?`,
 `trace_id?`, `parent_span?` (run manifest hash), `delegated_from?`,
 `subject?`, `started_at?`, `ended_at?` (default now), `commit?` (bool,
 default true; `false` returns `commit: null`), `message?` (default
@@ -81,7 +82,7 @@ Tenant-key uploads are salted in the tenant namespace.
 
 ### Search and proofs (reader)
 
-- `POST /v1/search`: `{ at, commit?, mode?, query?, embedding?, top_k?, filter? }` -> `{ commit, hits: [{ chunk, score, preview }], audit_manifest }`
+- `POST /v1/search`: `{ at, commit?, mode?, query?, embedding?, top_k?, filter? }` -> `{ commit, hits: [{ chunk, score, preview }], audit_manifest, receipt? }`
 - `POST /v1/proofs/chunk`: `{ commit, chunk, include_content?, head?, anchor_head? }` -> `{ proof_cbor }`
 - `POST /v1/proofs/verify`: `{ proof_cbor }` -> `{ valid, anchor, checkpoint }` or `{ valid: false, error }`
 
@@ -101,11 +102,18 @@ Tenant-key uploads are salted in the tenant namespace.
   that head's history.
 - Tenant keys cannot use `include_content`.
 
+Signed searches: a key with a client key must send
+`{ request: "<search JSON with a nonce of 32+ chars>", signature: "<hex ML-DSA-65 over request>" }`.
+`receipt` (`{ head, record, key_id, signature }`) is present when `serve` has
+`--sign-key`.
+
 ### Sessions and checkpoints
 
 - `POST /v1/sessions/append` (writer): `{ head, session_id, content, role?, ttl_secs? }` -> `{ seq, content_hash }`
 - `POST /v1/sessions/list` (reader): `{ head, session_id, at? }` -> `{ turns: [{ seq, role, created_at, expires_at, content }] }`
 - `POST /v1/checkpoints` (writer): `{ head }` -> `{ checkpoint }`
+- `POST /v1/checkpoints/witness` (reader): `{ head, since? }` -> `{ checkpoint, extension }` (hex CBOR: the latest checkpoint and proofs it extends `since`)
+- `POST /v1/checkpoints/cosign` (writer): `{ head, cosignature: { checkpoint, time, public_key, signature } }` -> `{ checkpoint }`
 
 `sessions/list` hides turns expired at `at` (default now).
 

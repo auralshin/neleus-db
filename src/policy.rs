@@ -54,7 +54,7 @@ pub enum Rule {
     RetentionFloor { min_secs: u64 },
     /// Every retrieval/run must name an acting principal.
     RequirePrincipal,
-    /// Commits must carry an ed25519 signature.
+    /// Commits must carry an ML-DSA-65 signature.
     RequireSignedCommits,
     /// Runs must carry provenance: a declared provider or links to the data
     /// they used (inputs / retrieved chunks).

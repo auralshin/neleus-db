@@ -42,6 +42,10 @@ pub struct KeyRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
     pub created_at: u64,
+    /// ML-DSA-65 public key hex; when set, every search by this key must be
+    /// signed by the client holding it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -58,6 +62,7 @@ pub struct Principal {
     pub key_id: String,
     pub role: Role,
     pub tenant: Option<String>,
+    pub client_key: Option<String>,
 }
 
 impl Principal {
@@ -129,6 +134,7 @@ impl AuthRegistry {
             key_id: record.id.clone(),
             role: record.role,
             tenant: record.tenant.clone(),
+            client_key: record.client_key.clone(),
         })
     }
 }
@@ -156,9 +162,23 @@ pub fn add_key(db_root: &Path, id: &str, role: Role, tenant: Option<&str>) -> Re
         role,
         tenant: tenant.map(str::to_string),
         created_at: crate::clock::now_unix()?,
+        client_key: None,
     });
     store_file(db_root, &file)?;
     Ok(token)
+}
+
+/// Require every search by key `id` to be signed under `public_hex`.
+pub fn set_client_key(db_root: &Path, id: &str, public_hex: &str) -> Result<()> {
+    crate::signing::MlDsaVerifier::from_public_hex(public_hex)?;
+    let mut file = load_file(db_root)?;
+    let record = file
+        .keys
+        .iter_mut()
+        .find(|k| k.id == id)
+        .ok_or_else(|| anyhow!("no key '{id}'"))?;
+    record.client_key = Some(public_hex.trim().to_string());
+    store_file(db_root, &file)
 }
 
 /// Revoke a key by id. Returns true if it existed.

@@ -27,7 +27,7 @@ fn cli_command_dispatch_end_to_end() {
 
     ok(&["db", "init", dbs]);
 
-    // ed25519 key; capture its public key from the JSON output (std string parse).
+    // ML-DSA-65 key; capture its public key from the JSON output (std string parse).
     let keyf = tmp.path().join("k.key");
     let keys = keyf.to_str().unwrap();
     let kout = ok(&["--db", dbs, "key", "generate", "--out", keys, "--json"]);
@@ -37,7 +37,7 @@ fn cli_command_dispatch_end_to_end() {
         .and_then(|s| s.split('"').next())
         .expect("public_key in output")
         .to_string();
-    assert_eq!(pubhex.len(), 64);
+    assert_eq!(pubhex.len(), 2 * 1952);
 
     // policy-as-code: apply, list, evaluate, remove-missing (no-op).
     let polf = tmp.path().join("p.json");
@@ -280,6 +280,23 @@ fn cli_storage_session_audit_surfaces() {
         bundle.to_str().unwrap(),
     ]);
     ok(&["--db", dbs, "audit", "verify", bundle.to_str().unwrap()]);
+}
+
+#[test]
+fn a_bare_output_file_name_lands_in_the_current_directory() {
+    let tmp = TempDir::new().unwrap();
+    let out = Command::new(bin())
+        .current_dir(tmp.path())
+        .args(["key", "generate", "--out", "k.key"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(tmp.path().join("k.key").exists());
+    assert!(tmp.path().join("k.key.pub").exists());
 }
 
 #[test]

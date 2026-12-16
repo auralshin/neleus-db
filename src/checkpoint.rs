@@ -1,7 +1,7 @@
 //! Transparency-log checkpoints: an append-only hash chain over a head's
 //! history, independent of the commit graph. Each checkpoint commits to its
 //! predecessor, so history rewrites break the chain even with the commit
-//! signing key. Optionally ed25519-signed; publishing the latest hash
+//! signing key. Optionally ML-DSA-65-signed; publishing the latest hash
 //! externally anchors everything below it.
 
 use anyhow::{Result, anyhow, bail};
@@ -15,7 +15,7 @@ use crate::merkle::{
     ConsistencyProof, MerkleLeaf, MerkleProof, prove_consistency, prove_inclusion,
     root as log_root, root_from_spine, spine, spine_append, verify_consistency, verify_inclusion,
 };
-use crate::signing::{Ed25519Signer, Ed25519Verifier, sign_raw};
+use crate::signing::{MlDsaSigner, MlDsaVerifier};
 
 pub const CHECKPOINT_TAG: &[u8] = b"checkpoint:";
 const CHECKPOINT_PAYLOAD_TAG: &[u8] = b"checkpoint_payload:";
@@ -58,8 +58,8 @@ pub struct Checkpoint {
     pub commit: CommitHash,
     pub sequence: u64,
     pub created_at: u64,
-    /// ed25519 signature over the payload hash; optional but recommended.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// ML-DSA-65 signature over the payload hash; optional but recommended.
+    #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
     pub signature: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
@@ -118,7 +118,7 @@ impl<'a> CheckpointStore<'a> {
     }
 
     /// Append a checkpoint for `head`'s current commit.
-    pub fn create(&self, head: &str, signer: Option<&Ed25519Signer>) -> Result<Hash> {
+    pub fn create(&self, head: &str, signer: Option<&MlDsaSigner>) -> Result<Hash> {
         let commit = self
             .db
             .refs
@@ -173,8 +173,8 @@ impl<'a> CheckpointStore<'a> {
         };
         if let Some(signer) = signer {
             let payload = checkpoint.payload_hash()?;
-            checkpoint.signature = Some(sign_raw(signer, payload.as_bytes()));
-            checkpoint.key_id = Some(format!("ed25519:{}", signer.public_key_hex()));
+            checkpoint.signature = Some(signer.sign_bytes(payload.as_bytes()));
+            checkpoint.key_id = Some(signer.key_id());
         }
 
         let hash = self
@@ -240,7 +240,7 @@ impl<'a> CheckpointStore<'a> {
     pub fn verify_chain(
         &self,
         head: &str,
-        verifier: Option<&Ed25519Verifier>,
+        verifier: Option<&MlDsaVerifier>,
         require_signatures: bool,
     ) -> Result<ChainReport> {
         let latest = self
@@ -409,19 +409,19 @@ mod tests {
         let (tmp, db) = test_db();
         let key = tmp.path().join("k");
         let public_hex = generate_keypair_file(&key).unwrap();
-        let signer = Ed25519Signer::from_seed_file(&key).unwrap();
+        let signer = MlDsaSigner::from_seed_file(&key).unwrap();
         let store = CheckpointStore::new(&db);
 
         commit(&db, "c1");
         store.create("main", Some(&signer)).unwrap();
 
-        let verifier = Ed25519Verifier::from_public_hex(&public_hex).unwrap();
+        let verifier = MlDsaVerifier::from_public_hex(&public_hex).unwrap();
         let report = store.verify_chain("main", Some(&verifier), true).unwrap();
         assert_eq!(report.signed, 1);
 
         let other_key = tmp.path().join("k2");
         let other_pub = generate_keypair_file(&other_key).unwrap();
-        let wrong = Ed25519Verifier::from_public_hex(&other_pub).unwrap();
+        let wrong = MlDsaVerifier::from_public_hex(&other_pub).unwrap();
         assert!(store.verify_chain("main", Some(&wrong), true).is_err());
     }
 

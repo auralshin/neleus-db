@@ -219,7 +219,7 @@ pub fn prove_chunk_anchored(
 /// anchored the chunk (`"doc"`, `"chunk"`, `"summary"`, `"run"`).
 /// Any commit signature is checked only under the key the commit names.
 pub fn verify_chunk_proof(proof: &ChunkProof) -> Result<&'static str> {
-    verify_chunk_proof_with(proof, None::<&crate::signing::Ed25519Verifier>)
+    verify_chunk_proof_with(proof, None::<&crate::signing::MlDsaVerifier>)
 }
 
 /// Like [`verify_chunk_proof`], but with `verifier` the commit must be signed
@@ -534,13 +534,13 @@ mod tests {
 
     #[test]
     fn trusted_key_rejects_unsigned_and_foreign_signed_commits() {
-        use crate::signing::{Ed25519Signer, Ed25519Verifier, generate_keypair_file};
+        use crate::signing::{MlDsaSigner, MlDsaVerifier, generate_keypair_file};
 
         let (tmp, mut db) = test_db();
         let key_a = generate_keypair_file(&tmp.path().join("a.key")).unwrap();
         let key_b = generate_keypair_file(&tmp.path().join("b.key")).unwrap();
-        let a = Ed25519Verifier::from_public_hex(&key_a).unwrap();
-        let b = Ed25519Verifier::from_public_hex(&key_b).unwrap();
+        let a = MlDsaVerifier::from_public_hex(&key_a).unwrap();
+        let b = MlDsaVerifier::from_public_hex(&key_b).unwrap();
 
         let (doc_hash, chunk) = ingest(&db, b"unsigned chunk");
         let commit = db
@@ -556,7 +556,7 @@ mod tests {
         );
 
         db.commit_store.set_signer(std::sync::Arc::new(
-            Ed25519Signer::from_seed_file(&tmp.path().join("a.key")).unwrap(),
+            MlDsaSigner::from_seed_file(&tmp.path().join("a.key")).unwrap(),
         ));
         let (doc_hash, chunk) = ingest(&db, b"signed chunk");
         let commit = db

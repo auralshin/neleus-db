@@ -254,7 +254,8 @@ pub fn verify_consistency(old_root: Hash, new_root: Hash, proof: &ConsistencyPro
         return false;
     }
     if proof.old_count == proof.new_count {
-        return old_root == new_root;
+        return old_root == new_root
+            && matches!(proof.nodes.as_slice(), [t] if seal(proof.old_count, *t) == old_root);
     }
     // The fold reconstructs bare tree hashes and seals them at the end, so the
     // claimed sizes are checked rather than trusted.
@@ -448,6 +449,79 @@ mod tests {
         let mut divergent = ls.clone();
         divergent[6] = MerkleLeaf::new(b"leaf:", b"divergent");
         assert!(!verify_consistency(honest_old, root(&divergent), &proof));
+    }
+
+    /// Exhaustive over small logs: every tampered proof fails, and so does any
+    /// proof against a log rewritten below the old size.
+    #[test]
+    fn consistency_rejects_every_small_forgery() {
+        const MAX: usize = 16;
+        for n in 1..=MAX {
+            let ls = leaves(n);
+            let new_root = root(&ls);
+            let hashes: Vec<Hash> = ls.iter().map(|l| l.0).collect();
+            // Genuine subtree hashes, so forgeries are built from real nodes.
+            let pool: Vec<Hash> = (0..n)
+                .flat_map(|a| (a + 1..=n).map(move |b| (a, b)))
+                .map(|(a, b)| mth(&hashes[a..b]))
+                .collect();
+            for m in 1..=n {
+                let old_root = root(&ls[..m]);
+                let honest = prove_consistency(&ls, m).unwrap();
+                let mut forged = Vec::new();
+                for old_count in 0..=MAX + 1 {
+                    for new_count in 0..=MAX + 1 {
+                        if (old_count, new_count) != (m, n) {
+                            forged.push(ConsistencyProof {
+                                old_count,
+                                new_count,
+                                nodes: honest.nodes.clone(),
+                            });
+                        }
+                    }
+                }
+                for i in 0..=honest.nodes.len() {
+                    for &h in &pool {
+                        let mut p = honest.clone();
+                        p.nodes.insert(i, h);
+                        forged.push(p);
+                    }
+                }
+                for i in 0..honest.nodes.len() {
+                    let mut p = honest.clone();
+                    p.nodes.remove(i);
+                    forged.push(p);
+                    for &h in pool.iter().filter(|&&h| h != honest.nodes[i]) {
+                        let mut p = honest.clone();
+                        p.nodes[i] = h;
+                        forged.push(p);
+                    }
+                }
+                for p in &forged {
+                    assert!(
+                        !verify_consistency(old_root, new_root, p),
+                        "n={n} m={m} accepted {p:?}"
+                    );
+                }
+
+                for j in 0..m {
+                    let mut other = ls.clone();
+                    other[j] = MerkleLeaf::new(b"leaf:", b"rewritten");
+                    let other_new = root(&other);
+                    let other_proof = prove_consistency(&other, m).unwrap();
+                    let at = format!("n={n} m={m} rewritten j={j}");
+                    assert!(
+                        !verify_consistency(root(&other[..m]), new_root, &honest),
+                        "{at}"
+                    );
+                    assert!(!verify_consistency(old_root, other_new, &honest), "{at}");
+                    assert!(
+                        !verify_consistency(old_root, other_new, &other_proof),
+                        "{at}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

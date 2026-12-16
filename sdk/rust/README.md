@@ -28,6 +28,11 @@ Methods: `health`, `blob_put`, `blob_get`, `put_document`, `commit`, `search`,
 `export_bundle`, `run` (builder: `head`, `agent_id`, `prompt`,
 `system_prompt`, `retrieved_chunks`, `input`, `output`, `message`, `commit`).
 
-Test: `cargo test` (starts an in-process server).
+Options, chained on the client: `with_server_key` (check each search
+receipt), `with_client_key` (sign each search), `with_verifier` (path to
+`neleus-verify`; default `$NELEUS_VERIFY`, else `PATH`).
+
+Test: `cargo build --bin neleus-verify` in the repo root, then `cargo test`
+here (starts an in-process server).
 
 Routes: [docs/http-api.md](../../docs/http-api.md).
