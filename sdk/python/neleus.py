@@ -109,7 +109,37 @@ def _parse_conn_str(conn: str) -> tuple[str, Optional[str]]:
     return f"{proto}://{rest}", token
 
 
-def connect(conn_str: Optional[str] = None, *, token: Optional[str] = None) -> "Client":
+def _split(text: str, size: int, overlap: int) -> list[str]:
+    if not 0 <= overlap < size:
+        raise NeleusError("overlap must be smaller than chunk_size")
+    return [text[i:i + size] for i in range(0, max(len(text) - overlap, 1), size - overlap)]
+
+
+def openai_embedder(model: str, *, base_url: str = "https://api.openai.com/v1",
+                    api_key: Optional[str] = None):
+    """An `embed` callback for any OpenAI-compatible `/embeddings` endpoint.
+
+    `api_key` defaults to `$OPENAI_API_KEY`; local servers usually need none.
+    """
+    key = api_key or os.environ.get("OPENAI_API_KEY")
+    headers = {"content-type": "application/json"}
+    if key:
+        headers["authorization"] = f"Bearer {key}"
+
+    def embed(texts: list[str]) -> list[list[float]]:
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/embeddings", headers=headers,
+            data=json.dumps({"model": model, "input": texts}).encode(),
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.load(resp)["data"]
+        return [d["embedding"] for d in sorted(data, key=lambda d: d["index"])]
+
+    return embed
+
+
+def connect(conn_str: Optional[str] = None, *, token: Optional[str] = None,
+            embed=None) -> "Client":
     # conn_str: a neleus:// string, an http(s):// base URL, or None -> $NELEUS_URL.
     conn_str = conn_str or os.environ.get("NELEUS_URL")
     if not conn_str:
@@ -119,7 +149,7 @@ def connect(conn_str: Optional[str] = None, *, token: Optional[str] = None) -> "
         token = token or parsed
     else:
         url = conn_str
-    return Client(url, token=token)
+    return Client(url, token=token, embed=embed)
 
 
 # --------------------------------------------------------------------------- #
@@ -270,10 +300,16 @@ class Client:
 
     With `server_key` (the server's public key hex) every search's receipt is
     checked locally by `neleus-verify`. This SDK cannot sign requests.
+
+    With `embed` (a function from a list of texts to one vector each, such as
+    `openai_embedder(...)`), `put_document` stores a vector per chunk and
+    `search` embeds the query.
     """
 
     def __init__(self, url: str, token: Optional[str] = None, *,
-                 server_key: Optional[str] = None, verifier: Optional[str] = None):
+                 server_key: Optional[str] = None, verifier: Optional[str] = None,
+                 embed=None):
+        self._embed = embed
         self._t = HttpTransport(url, token)
         self._server_key = server_key.strip() if server_key else None
         self._verifier = verifier or os.environ.get("NELEUS_VERIFY", "neleus-verify")
@@ -285,16 +321,26 @@ class Client:
         chunk_size: Optional[int] = None, overlap: Optional[int] = None,
         metadata: Optional[dict] = None,
     ) -> dict:
-        return self._t.request("POST", "/v1/documents", {
-            "head": head, "source": source, "text": text,
-            "chunk_size": chunk_size, "overlap": overlap, "metadata": metadata,
-        })
+        body = {"head": head, "source": source, "text": text, "metadata": metadata}
+        if self._embed is None:
+            body.update(chunk_size=chunk_size, overlap=overlap)
+        else:
+            # Cut here, in characters: the vectors must match the stored chunks.
+            chunks = _split(text, chunk_size or 512, 64 if overlap is None else overlap)
+            vectors = self._embed(chunks)
+            if len(vectors) != len(chunks):
+                raise NeleusError("embed returned a different number of vectors than texts")
+            body["chunks"] = [{"text": c, "embedding": list(v)} for c, v in zip(chunks, vectors)]
+        return self._t.request("POST", "/v1/documents", body)
 
     def search(
         self, at: str, *, query: Optional[str] = None,
         embedding: Optional[list[float]] = None, mode: str = "hybrid",
         top_k: int = 10, filter: Optional[dict] = None, commit: Optional[str] = None,
     ) -> dict:
+        if (embedding is None and query is not None and self._embed is not None
+                and mode != "semantic"):
+            embedding = list(self._embed([query])[0])
         res = self._t.request("POST", "/v1/search", {
             "at": at, "commit": commit, "mode": mode, "query": query, "embedding": embedding,
             "top_k": top_k, "filter": filter,

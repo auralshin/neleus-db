@@ -80,6 +80,38 @@ export interface ClientOptions {
   serverKey?: string;
   /** `neleus-verify` binary; default `$NELEUS_VERIFY` or `neleus-verify` on PATH. */
   verifyBin?: string;
+  /** With it, `putDocument` stores a vector per chunk and `search` embeds the query. */
+  embed?: Embed;
+}
+
+/** Texts in, one vector each out, in order. */
+export type Embed = (texts: string[]) => Promise<number[][]> | number[][];
+
+/** An `embed` callback for any OpenAI-compatible `/embeddings` endpoint. */
+export function openAIEmbedder(opts: { model: string; baseUrl?: string; apiKey?: string; fetch?: typeof fetch }): Embed {
+  const url = `${(opts.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "")}/embeddings`;
+  const key = opts.apiKey ?? (globalThis as any).process?.env?.OPENAI_API_KEY;
+  return async (texts) => {
+    const res = await (opts.fetch ?? fetch)(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+      body: JSON.stringify({ model: opts.model, input: texts }),
+    });
+    if (!res.ok) throw new NeleusError(`embeddings request failed: ${res.status}`, { status: res.status });
+    const { data } = (await res.json()) as { data: { index: number; embedding: number[] }[] };
+    return data.sort((a, b) => a.index - b.index).map((d) => d.embedding);
+  };
+}
+
+// By code point, so a chunk never ends inside a character.
+function split(text: string, size: number, overlap: number): string[] {
+  if (overlap < 0 || overlap >= size) throw new NeleusError("overlap must be smaller than chunkSize");
+  const chars = Array.from(text);
+  const out: string[] = [];
+  for (let i = 0; i < Math.max(chars.length - overlap, 1); i += size - overlap) {
+    out.push(chars.slice(i, i + size).join(""));
+  }
+  return out;
 }
 
 // Node-only modules load on demand, so the client still loads in browsers.
@@ -116,11 +148,13 @@ export class Client {
   private timeoutMs: number;
   private fetchImpl: typeof fetch;
   private clientKey?: string;
+  private embed?: Embed;
   private serverKey?: string;
   private verifyBin?: string;
 
   constructor(url: string, opts: ClientOptions = {}) {
     this.clientKey = opts.clientKey?.trim();
+    this.embed = opts.embed;
     this.serverKey = opts.serverKey?.trim();
     this.verifyBin = opts.verifyBin;
     this.url = url.replace(/\/$/, "");
@@ -196,12 +230,25 @@ export class Client {
     return ((await res.json()) as { hash: string }).hash;
   }
 
-  putDocument(
+  async putDocument(
     head: string,
     source: string,
     text: string,
     opts: { chunkSize?: number; overlap?: number; metadata?: Filter & Record<string, unknown> } = {},
   ): Promise<{ manifest: string; commit: string }> {
+    if (this.embed) {
+      // Cut here: the vectors must match the stored chunks.
+      const chunks = split(text, opts.chunkSize ?? 512, opts.overlap ?? 64);
+      const vectors = await this.embed(chunks);
+      if (vectors.length !== chunks.length) throw new NeleusError("embed returned a different number of vectors than texts");
+      return this.json("POST", "/v1/documents", {
+        head,
+        source,
+        text,
+        chunks: chunks.map((c, i) => ({ text: c, embedding: vectors[i] })),
+        metadata: opts.metadata ?? null,
+      });
+    }
     return this.json("POST", "/v1/documents", {
       head,
       source,
@@ -222,12 +269,14 @@ export class Client {
     at: string,
     opts: { query?: string; embedding?: number[]; mode?: SearchMode; topK?: number; filter?: Filter; commit?: string } = {},
   ): Promise<SearchResult> {
+    const mode = opts.mode ?? "hybrid";
+    const embedQuery = this.embed && opts.query != null && !opts.embedding && mode !== "semantic";
     const body = {
       at,
       commit: opts.commit ?? null,
-      mode: opts.mode ?? "hybrid",
+      mode,
       query: opts.query ?? null,
-      embedding: opts.embedding ?? null,
+      embedding: embedQuery ? (await this.embed!([opts.query!]))[0] : (opts.embedding ?? null),
       top_k: opts.topK ?? 10,
       filter: opts.filter ?? null,
     };

@@ -1144,6 +1144,7 @@ mod tests {
             chunks: vec![chunk_hash],
             original: original_hash,
             metadata: None,
+            embeddings: None,
         };
         let manifest_hash = db.manifest_store.put_manifest(&doc).unwrap();
 

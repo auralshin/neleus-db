@@ -251,11 +251,10 @@ fn classify_manifest(bytes: &[u8], subject: &str, scan: &mut Scan) {
             &mut scan.foreign
         };
         dest.insert(doc.original);
-        for &chunk in &doc.chunks {
-            dest.insert(chunk);
-        }
+        let indexed = || doc.chunks.iter().chain(doc.embeddings.iter().flatten());
+        dest.extend(indexed().copied());
         if mine {
-            scan.chunk_content.extend(doc.chunks.iter().copied());
+            scan.chunk_content.extend(indexed().copied());
         }
         return;
     }
