@@ -472,6 +472,21 @@ fn notify(webhook: Option<&str>, event: &crate::events::Event) {
     });
 }
 
+/// Post `{kind, timestamp, data}` to the policy webhook, if one is set. A
+/// short-lived process must join the handle or the post is lost on exit.
+pub fn notify_webhook(
+    db_root: &std::path::Path,
+    kind: &str,
+    timestamp: u64,
+    data: serde_json::Value,
+) -> Option<std::thread::JoinHandle<()>> {
+    let url = load(db_root).ok()?.webhook?;
+    let payload = serde_json::json!({"kind": kind, "timestamp": timestamp, "data": data});
+    Some(std::thread::spawn(move || {
+        let _ = crate::alert::post_webhook(&url, &payload);
+    }))
+}
+
 fn tip_commit(db: &Database, head: &str) -> Result<Option<Commit>> {
     let Some(hash) = db.refs.head_get(head)? else {
         return Ok(None);

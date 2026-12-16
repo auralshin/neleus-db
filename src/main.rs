@@ -1792,6 +1792,7 @@ fn main() -> Result<()> {
                         record.method
                     ),
                 )?;
+                await_webhook(record.announce(&db_path));
             }
             ErasureCommands::List => {
                 let records: Vec<_> = neleus_db::events::read(&db_path)?
@@ -1916,6 +1917,7 @@ fn main() -> Result<()> {
                         serde_json::json!({"head": head, "checkpoint": hash.to_string(), "signed": signer.is_some()}),
                         &hash.to_string(),
                     )?;
+                    await_webhook(store.announce(hash)?);
                 }
                 CheckpointCommands::Verify {
                     head,
@@ -2311,6 +2313,15 @@ fn decode_key(key: &str, enc: &KeyEncoding) -> Result<Vec<u8>> {
 /// Apply enforce-mode policies to a local write, mirroring the server routes so
 /// filesystem access cannot bypass compliance rules. The local operator is the
 /// principal.
+// Bounded: a scheduled command must not hang on a dead webhook.
+fn await_webhook(posted: Option<std::thread::JoinHandle<()>>) {
+    let Some(posted) = posted else { return };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !posted.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn enforce_cli_write(db: &Database, op: &str, head: &str, has_provenance: bool) -> Result<()> {
     neleus_db::policy::enforce_write(
         db,

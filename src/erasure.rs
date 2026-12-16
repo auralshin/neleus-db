@@ -108,6 +108,25 @@ pub fn erase_subject(engine: &Engine, subject: &str, opts: EraseOptions) -> Resu
     Ok(record)
 }
 
+impl ErasureRecord {
+    /// Post this erasure to the policy webhook, if one is set. Blob hashes
+    /// stay out; the event log has them.
+    pub fn announce(&self, db_root: &Path) -> Option<std::thread::JoinHandle<()>> {
+        crate::policy::notify_webhook(
+            db_root,
+            "erasure",
+            self.erased_at,
+            serde_json::json!({
+                "subject": self.subject,
+                "reason": self.reason,
+                "requested_by": self.requested_by,
+                "blobs": self.blobs.len(),
+                "signed_by": self.signed_by,
+            }),
+        )
+    }
+}
+
 /// True if some recorded erasure covers `hash` — i.e. the blob is legitimately
 /// gone, not tampered. Verifiers use this to accept a missing blob.
 pub fn covers(db_root: &Path, hash: Hash) -> Result<bool> {

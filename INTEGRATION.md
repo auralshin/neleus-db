@@ -251,3 +251,5 @@ a commit in that head's history. In the SDKs, pass `head` and
   policies in [docs/policy.md](docs/policy.md).
 - Replicate to another `serve` or to an S3-compatible bucket with
   `db push` / `db pull` ([docs/cli.md](docs/cli.md#db)).
+- Checkpoints, erasures and policy violations post to the policy webhook
+  ([docs/policy.md](docs/policy.md#webhook)).

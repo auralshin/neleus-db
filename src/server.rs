@@ -1569,6 +1569,7 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
             let hash = engine
                 .checkpoints()
                 .create(head, state.audit_signer.as_ref())?;
+            engine.checkpoints().announce(hash)?;
             Ok(Response::Json(200, json!({"checkpoint": hash.to_string()})))
         }
 
@@ -1815,6 +1816,7 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
                     signer: state.audit_signer.as_ref(),
                 },
             )?;
+            record.announce(&db.root);
             Ok(Response::Json(200, serde_json::to_value(record)?))
         }
 

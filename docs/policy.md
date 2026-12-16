@@ -86,6 +86,17 @@ HTTP: `GET /v1/events` with `?since=<seq>`, `?wait=<secs>` (long-poll, max 30),
 
 Each logged violation is POSTed as JSON to `webhook` on a background thread,
 so it never delays the write. Only `http://` is supported; use a local
-forwarder for HTTPS targets. The URL is shown only to admins.
+forwarder for HTTPS targets. The URL is shown only to admins. Posts travel in
+clear text, an erasure's subject id included, so keep the target on loopback
+or a private network.
+
+The same webhook receives `{ kind, timestamp, data }` for:
+
+- `checkpoint`: `{ head, checkpoint, commit, sequence, signed }`, from
+  `checkpoint new` and `POST /v1/checkpoints`.
+- `erasure`: `{ subject, reason, requested_by, blobs (count), signed_by }`.
+
+Delivery is best effort and not retried; the event log and checkpoint chain
+are the record. The CLI waits at most 5 s for the post.
 
 Other commands (`policy list`, `policy rm --id <id>`) are in [cli.md](cli.md).
