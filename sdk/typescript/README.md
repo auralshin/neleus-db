@@ -35,6 +35,9 @@ Embeddings: `new Client(url, { token, embed })` stores a vector per chunk in
 `(texts: string[]) => number[][]`; `openAIEmbedder({ model, baseUrl?, apiKey? })`
 calls an OpenAI-compatible `/embeddings` endpoint.
 
+With `@opentelemetry/api` installed (Node), `search` sets `neleus.head`,
+`neleus.commit` and `neleus.record` on the active span.
+
 Test: `npm run build && npm test` (needs `cargo build --release` at the repo
 root, or `NELEUS_BIN`).
 

@@ -254,3 +254,7 @@ a commit in that head's history. In the SDKs, pass `head` and
   `db push` / `db pull` ([docs/cli.md](docs/cli.md#db)).
 - Checkpoints, erasures and policy violations post to the policy webhook
   ([docs/policy.md](docs/policy.md#webhook)).
+- Tracing: with `opentelemetry-api` (Python) or `@opentelemetry/api` (Node)
+  installed, each SDK search sets `neleus.head`, `neleus.commit` and
+  `neleus.record` on the caller's active span, and a Python run takes its
+  `trace_id` from that span when none is given.
