@@ -239,6 +239,56 @@ pub fn merge_pack_file(
     result
 }
 
+/// Refs where a pack holds history `db` lacks. Nothing is merged: copying the
+/// pack's objects in would bring back content erased here.
+pub fn pack_missing_history(db: &Database, pack_file: &Path) -> Result<Vec<String>> {
+    let staging = db
+        .root
+        .join("meta")
+        .join(crate::atomic::build_temp_name("check-staging")?);
+    let result =
+        crate::pack::unpack(pack_file, &staging, true).and_then(|_| missing_history(db, &staging));
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+fn missing_history(db: &Database, remote_root: &Path) -> Result<Vec<String>> {
+    let remote = crate::refs::RefsStore::new(
+        remote_root.join("refs"),
+        crate::wal::Wal::new(remote_root.join("wal")),
+    );
+    let checkpoints = crate::checkpoint::CheckpointStore::new(db);
+    let mut missing = Vec::new();
+    for (name, theirs) in remote.list_heads()? {
+        let held = match db.refs.head_get(&name)? {
+            Some(ours) => ours == theirs || is_ancestor(db, theirs, ours)?,
+            None => false,
+        };
+        if !held {
+            missing.push(name);
+        }
+    }
+    for (name, theirs) in remote.list_checkpoints()? {
+        let held = match db.refs.checkpoint_get(&name)? {
+            Some(ours) => checkpoint_chain_contains(&checkpoints, ours, theirs)?,
+            None => false,
+        };
+        if !held {
+            missing.push(format!("checkpoint:{name}"));
+        }
+    }
+    for (name, theirs) in remote.list_records()? {
+        let held = match db.refs.record_get(&name)? {
+            Some(ours) => record_chain_contains(db, ours, theirs)?,
+            None => false,
+        };
+        if !held {
+            missing.push(format!("records:{name}"));
+        }
+    }
+    Ok(missing)
+}
+
 /// Is `ancestor` reachable from `descendant` through any parent edges?
 pub(crate) fn is_ancestor(
     db: &Database,
@@ -331,10 +381,19 @@ pub fn clone(path: &Path, remote_url: &str, token: Option<&str>) -> Result<Merge
     let meta = path.join("meta");
     fs::create_dir_all(&meta)?;
     let tmp = meta.join(crate::atomic::build_temp_name("clone")?);
-    let staging = meta.join(crate::atomic::build_temp_name("clone-staging")?);
     fs::write(&tmp, &body)?;
+    let result = clone_pack(path, &tmp);
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+/// Create a database at `path` from a peer's pack file.
+pub fn clone_pack(path: &Path, pack_file: &Path) -> Result<MergeReport> {
+    let meta = path.join("meta");
+    fs::create_dir_all(&meta)?;
+    let staging = meta.join(crate::atomic::build_temp_name("clone-staging")?);
     let result = (|| {
-        crate::pack::unpack(&tmp, &staging, true)?;
+        crate::pack::unpack(pack_file, &staging, true)?;
         let remote_cfg: serde_json::Value =
             serde_json::from_slice(&fs::read(staging.join("meta").join("config.json"))?)?;
         let key = remote_cfg
@@ -349,7 +408,6 @@ pub fn clone(path: &Path, remote_url: &str, token: Option<&str>) -> Result<Merge
         // A fresh replica has no policies yet.
         merge_tree(&Database::open(path)?, &staging, &|_| Ok(()))
     })();
-    let _ = fs::remove_file(&tmp);
     let _ = fs::remove_dir_all(&staging);
     result
 }

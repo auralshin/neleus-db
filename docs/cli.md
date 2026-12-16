@@ -6,7 +6,7 @@ authoritative.
 
 ## db
 
-- `db init <path> [--replica-of <url>] [--token-env <VAR>]`: Create a database; `--replica-of` clones a `serve` peer and adopts its secret.
+- `db init <path> [--replica-of <url>] [--token-env <VAR>]`: Create a database; `--replica-of` clones a `serve` peer or an `s3://` pack and adopts its secret.
 - `db reencrypt [--new-password-env <VAR>]`: Rotate the encryption password (default env `NELEUS_DB_NEW_ENCRYPTION_PASSWORD`).
 - `db pack <out> [--compress]`: Export to one file; `--compress` uses zstd.
 - `db unpack <input> [--force] [--verify-only]`: Restore from a pack, or only check it.
@@ -17,6 +17,22 @@ authoritative.
 - `db push --remote <url> [--token-env <VAR>]`: Push to a peer (fast-forward only).
 
 `--token-env` defaults to `NELEUS_DB_TOKEN`; the remote needs an admin key.
+
+S3 remotes: `<url>` may be `s3://<bucket>/<object key>` for `--replica-of`,
+`pull` and `push`. They run the `aws` CLI (v2, with `put-object --if-match`),
+which supplies credentials, region and, through `AWS_ENDPOINT_URL`, other
+S3-compatible stores.
+
+- The remote is one pack object of at most 5 GB.
+- `push` refuses while the bucket holds history this database lacks (`pull`
+  first), then replaces the object only if it has not changed since it was
+  read. A lost race fails with "changed during the push"; run it again.
+- `pull` copies in what the bucket holds, including content erased here since
+  the last push. After an erasure, push before anyone pulls, and note that
+  bucket versioning keeps the erased content in old object versions.
+- The pack contains the database secret and everything under `meta/`. Anyone
+  who can read the object is a database admin; restrict the bucket and turn on
+  bucket encryption.
 
 ## blob, object
 
