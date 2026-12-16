@@ -35,8 +35,8 @@ authoritative.
 
 `put-run` flags: `--head <h>` (default `main`), `--provider <p>`, `--system-prompt-file <f>`,
 `--params-json <f>`, `--param k=v` (repeatable, numbers and bools inferred),
-`--retrieved-chunk <hash>` (repeatable), `--io-hashes in:<hash>|out:<hash>`
-(repeatable), `--sdk-version <v>`, `--agent-id <id>`, `--started-at <unix>`,
+`--retrieved-chunk <hash>` (repeatable), `--retrieval <record>` (repeatable; a
+search record this run used), `--io-hashes in:<hash>|out:<hash>` (repeatable), `--sdk-version <v>`, `--agent-id <id>`, `--started-at <unix>`,
 `--ended-at <unix>` (both default to now).
 
 ## state
@@ -52,7 +52,7 @@ authoritative.
 
 ## commit, log, proof
 
-- `commit new --head <h> --author <a> --message <m> [--manifest <hash>]... [--sign-key <seed>]`: Create a commit, optionally ed25519-signed.
+- `commit new --head <h> --author <a> --message <m> [--manifest <hash>]... [--sign-key <seed>]`: Create a commit, optionally ML-DSA-65-signed.
 - `commit verify <hash> --public-key <hex>`: Verify a signed commit.
 - `log <head>`: Walk commit history.
 - `proof state <head> <key> [--key-encoding ...]`: Membership or non-membership proof.
@@ -76,9 +76,10 @@ hash is printed.
 
 ## key, checkpoint
 
-- `key generate --out <file>`: Write an ed25519 seed (0600), print the public key.
+- `key generate --out <file>`: Write an ML-DSA-65 seed (0600) and the public key hex to `<file>.pub`; print the key id.
 - `checkpoint new --head <h> [--sign-key <seed>]`: Append a checkpoint.
 - `checkpoint verify --head <h> [--public-key <hex>] [--require-signatures]`: Verify the chain to genesis.
+- `witness --url <u> --head <h> --key <seed> --state <file> [--server-key <hex>] [--token-env <var>]`: Cosign the peer's latest checkpoint after checking it extends the one in `--state`.
 
 ## session
 
@@ -91,6 +92,7 @@ hash is printed.
 - `audit log --head <h> [--from <unix>] [--to <unix>]`: List retrieval records.
 - `audit export --head <h> --out <file> [--from] [--to] [--sign-key <seed>] [--anchor <checkpoint>]`: Write a `.nelaudit` bundle; `--anchor` adds a consistency proof from a retained checkpoint.
 - `audit verify <input> [--public-key <hex>] [--require-signature] [--anchor <checkpoint>]`: Verify a bundle offline, same as `neleus-verify`.
+- `audit replay --head <h> [--record <hash>]`: Rebuild the index from scratch and re-run recorded searches; exits 1 if any differ.
 
 `--from`/`--to` default to the full history.
 
@@ -119,7 +121,7 @@ key, and backups and replicas keep their copies.
 ## serve, auth
 
 - `serve`: Start the HTTP server and bundled console.
-- `auth add-key --id <id> --role reader|writer|admin [--tenant <t>]`: Mint an API token (printed once); `--tenant` pins it to `<tenant>/`.
+- `auth add-key --id <id> --role reader|writer|admin [--tenant <t>] [--client-key <hex>]`: Mint an API token (printed once); `--tenant` pins it to `<tenant>/`; `--client-key` requires every search by it to be signed by that ML-DSA-65 key.
 - `auth remove-key --id <id>`: Revoke a key.
 - `auth list-keys`: List key metadata.
 
@@ -131,15 +133,21 @@ key, and backups and replicas keep their copies.
 - `--no-bootstrap`: Do not mint the loopback bootstrap admin token.
 - `--cors-origin <origin>`: Set `Access-Control-Allow-Origin`; `*` allows any.
 - `--open`: Open the console in a browser.
-- `--sign-key <seed>`: Sign audit bundles exported over HTTP.
+- `--sign-key <seed>`: Sign audit bundles exported over HTTP and return a signed receipt with each search.
 
 Routes: [http-api.md](http-api.md).
 
 ## neleus-verify
 
 ```
-neleus-verify <bundle> [--public-key <hex>] [--require-signature] [--anchor <checkpoint>] [--json]
+neleus-verify <bundle> [--public-key <hex>] [--require-signature] [--anchor <checkpoint>]
+              [--receipts <jsonl>] [--client-key <hex>]... [--witness <hex>... [--quorum <n>]] [--json]
+neleus-verify --receipt <json> --public-key <hex> [--json]
+neleus-verify --chunk-proof <file> [--public-key <hex>] [--json]
 ```
+
+`--receipts` checks saved receipts against the bundle; `--client-key` checks
+signed requests by those clients. `--quorum` defaults to every `--witness`.
 
 Needs no database or network. Prints `VERIFIED: ...` and exits 0, or
 `INVALID: ...` and exits 1. The report includes `commits_signed` and

@@ -7,7 +7,7 @@ use neleus_db::commit::{COMMIT_TAG, Commit, CommitSignature};
 use neleus_db::hash::{Hash, hash_typed};
 use neleus_db::manifest::{
     ChunkManifest, ChunkMetadata, ChunkingSpec, DocManifest, MANIFEST_TAG, QueryHit, QueryManifest,
-    RunManifest, SummaryManifest, ToolCallRef,
+    RunManifest, SearchParams, SignedRequest, SummaryManifest, ToolCallRef,
 };
 use neleus_db::merkle::MerkleProof;
 use neleus_db::retrieval_proof::{ChunkProof, ProofAnchor};
@@ -41,9 +41,10 @@ fn golden_encodings() {
         state_root: h(2),
         manifests: vec![h(3), h(4)],
         signature: Some(CommitSignature {
-            scheme: "ed25519".into(),
+            scheme: "ml-dsa-65".into(),
             key_id: Some("k".into()),
-            signature: vec![7; 64],
+            public_key: vec![6; 1952],
+            signature: vec![7; 3309],
         }),
         payload_hash: Some(h(5)),
     };
@@ -106,6 +107,19 @@ fn golden_encodings() {
         }],
         seq: 9,
         prev: Some(h(22)),
+        params: SearchParams {
+            engine: "0.0.0".into(),
+            fetch: 40,
+            ef: 96,
+            rrf_k: 60,
+            exact_scan_limit: 1024,
+        },
+        log_spine: vec![h(34), h(35)],
+        request: Some(SignedRequest {
+            mu: vec![8; 64],
+            key_id: "ml-dsa-65:k".into(),
+            signature: vec![9; 3309],
+        }),
     };
     let run = RunManifest {
         schema_version: 1,
@@ -124,6 +138,7 @@ fn golden_encodings() {
         system_prompt: None,
         model_parameters: None,
         retrieved_chunks: vec![h(27)],
+        retrievals: vec![h(36)],
         sdk_version: None,
         agent_id: Some("a".into()),
         trace_id: None,
@@ -170,7 +185,7 @@ fn golden_encodings() {
     let want = [
         (
             "commit",
-            "00956597a39d16184c6586a50754b749f8696431023aa64649b60b09c0d790eb",
+            "e17cd25712a6ab86d4283b432cb933265d498fa3e6c66bd1d2bfdb6af2458306",
         ),
         (
             "checkpoint",
@@ -190,11 +205,11 @@ fn golden_encodings() {
         ),
         (
             "query",
-            "a891e50ca24c9fd12ec57eb2a19cb6e351edffa85c58841a862e8fb3ea8852fe",
+            "9c94f5e77ef21f01a08c9ca163ee247551397adf0feed9525ba89cb4b1a2db04",
         ),
         (
             "run",
-            "7aaabaf6c32bbc922e31800649d15a94ca44ec88b4e01d235e6921dd65df4224",
+            "c81ab1b585ccb20471cf9f2f2d42becfbd3cb1c853a6b847b3d94598f699a38c",
         ),
         (
             "chunk_proof",
@@ -204,4 +219,45 @@ fn golden_encodings() {
     for ((name, g), (_, w)) in got.iter().zip(want) {
         assert_eq!(g, w, "{name} encoding changed");
     }
+}
+
+/// An index segment hashes and scores the same on every OS: HNSW levels and
+/// BM25 idf use no platform math. CI on Linux checks these macOS pins.
+#[test]
+fn golden_index_segment() {
+    use neleus_db::engine::{ChunkInput, IndexSegment, SearchFilter};
+    let inputs: Vec<ChunkInput> = (0..1100u32)
+        .map(|i| ChunkInput {
+            chunk_hash: hash_typed(b"golden_chunk:", &i.to_le_bytes()),
+            text: format!(
+                "doc {i} term{} shared words w{} {}",
+                i % 7,
+                i % 13,
+                "pad ".repeat(i as usize % 5)
+            ),
+            embedding: Some(
+                hash_typed(b"golden_vec:", &i.to_le_bytes()).0[..8]
+                    .iter()
+                    .map(|&b| f32::from(b) - 127.5)
+                    .collect(),
+            ),
+            meta: None,
+        })
+        .collect();
+    let seg = IndexSegment::build(vec![], inputs);
+    assert!(seg.hnsw.is_some());
+    let f = SearchFilter::default();
+    let bits = |hits: Vec<neleus_db::engine::SegmentHit>| -> Vec<(u32, u32)> {
+        hits.iter().map(|h| (h.doc, h.score.to_bits())).collect()
+    };
+    let query: Vec<f32> = (0..8).map(|j| j as f32 - 3.5).collect();
+    let got = (
+        digest(b"segment:", &seg),
+        bits(seg.bm25("term3 words w5", 5, &f)),
+        bits(seg.vector(&query, 5, &f)),
+    );
+    assert_eq!(
+        format!("{got:?}"),
+        "(\"8f851cf610aea3962b8936a1ef43475c1d68be9903791ae5c0f76a75c7909893\", [(395, 1084376360), (850, 1084376360), (31, 1083742513), (486, 1083742513), (941, 1083742513)], [(97, 1064521902), (330, 1063397938), (706, 1063126851), (699, 1062479332), (117, 1062461847)])"
+    );
 }

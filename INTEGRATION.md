@@ -18,7 +18,7 @@ front of `serve`.
 | Rust, DB in process | `neleus_db::Engine` |
 | Python, DB in process | [`sdk/python-native`](sdk/python-native) (PyO3) |
 | Python, remote DB | [`sdk/python`](sdk/python) (HTTP, stdlib only) |
-| TypeScript / Node 18+ / browser | [`@neleus/client`](sdk/typescript) |
+| TypeScript / Node 18+ / browser (signed searches: Node 24.6+; local verify: Node) | [`@neleus/client`](sdk/typescript) |
 | Rust, remote DB | [`neleus-client`](sdk/rust) |
 | Anything else | the HTTP API |
 
@@ -145,8 +145,8 @@ let proof = engine.prove(found.commit, found.hits[0].chunk_hash, true)?;
 neleus_db::verify_chunk_proof(&proof)?;
 ```
 
-To sign commits, call `engine.set_commit_signer` with an `Ed25519Signer`
-(`Ed25519Signer::from_seed_file`, key from `neleus-db key generate --out k.key`).
+To sign commits, call `engine.set_commit_signer` with an `MlDsaSigner`
+(`MlDsaSigner::from_seed_file`, key from `neleus-db key generate --out k.key`).
 
 ## Rust, HTTP
 
@@ -162,8 +162,10 @@ assert!(c.verify(&proof)?.valid);
 ## Proofs and audit bundles
 
 A **chunk proof** shows a chunk was in the corpus at a commit. It verifies with
-`verify_chunk_proof`, `POST /v1/proofs/verify`, or
-`neleus-db proof verify-chunk`. Without an anchor it only shows internal
+`verify_chunk_proof`, `neleus-verify --chunk-proof <file>`, or
+`neleus-db proof verify-chunk`. The SDKs' `verify` runs `neleus-verify`
+locally (`$NELEUS_VERIFY` or `PATH`), so the server is not trusted to check
+its own proofs. Without an anchor it only shows internal
 consistency, so compare the commit hash with one you trust, or anchor it in a
 checkpoint (`anchor_head` / `--anchor-head`).
 
@@ -171,21 +173,23 @@ An **audit bundle** carries a head's retrieval records for a time window and
 verifies with the standalone `neleus-verify` binary (no database, no network):
 
 ```
-neleus-db --db ./db key generate --out audit.key            # prints public key
+neleus-db --db ./db key generate --out audit.key            # writes audit.key.pub, prints the key id
 neleus-db --db ./db checkpoint new --head main --sign-key audit.key
 neleus-db --db ./db audit export --head main --from <unix> --to <unix> \
     --out q1.nelaudit --sign-key audit.key [--anchor <checkpoint>]
-neleus-verify q1.nelaudit --public-key <hex> --require-signature [--anchor <checkpoint>]
+neleus-verify q1.nelaudit --public-key "$(cat audit.key.pub)" --require-signature [--anchor <checkpoint>]
 ```
 
 Over HTTP, `POST /v1/audit/export` returns the bundle (TypeScript
 `exportBundle`, Rust `export_bundle`). It is signed only if `serve` was started
 with `--sign-key`. The same key then also signs the server's commits and
-erasure records. Checkpoints made over HTTP are not signed.
+erasure records, its checkpoints and its search receipts.
 
 Things to know:
 
-- Make a checkpoint right before exporting. Records newer than the latest
+- Make a checkpoint right before exporting (with witnesses: checkpoint, let
+  the witnesses run, then export; a bundle carries only the latest
+  checkpoint's cosignatures). Records newer than the latest
   checkpoint are not pinned, so dropping them from the end is not detectable.
 - `--public-key` checks the bundle signature and any checkpoint signatures, so
   sign both with the same key.
@@ -193,6 +197,21 @@ Things to know:
 - `--anchor` takes a checkpoint hash the auditor kept from earlier. The bundle
   must extend it, and records at or below its pin cannot be truncated or
   re-chained.
+
+**Receipts.** With `--sign-key`, each search response carries a `receipt`.
+Pass the server's public key to an SDK (`serverKey`, `with_server_key`,
+`server_key`) and every receipt is checked locally against what was served.
+Keep receipts as JSON lines and reconcile them with a bundle:
+`neleus-verify q1.nelaudit --public-key <hex> --receipts receipts.jsonl`.
+
+**Signed requests.** `auth add-key ... --client-key <hex>` makes that key sign
+every search (`clientKey` in TypeScript, `with_client_key` in Rust; the
+stdlib Python SDK cannot sign). Unsigned searches by it are refused.
+
+**Witnesses.** An auditor runs, on a schedule,
+`neleus-db witness --url <server> --head main --key w.key --state w-main.json`
+with a writer token in `NELEUS_DB_TOKEN`. Verify with
+`neleus-verify q1.nelaudit --witness <hex> --witness <hex> --quorum 2`.
 
 ## Tenants
 

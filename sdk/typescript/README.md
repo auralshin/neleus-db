@@ -1,7 +1,8 @@
 # @neleus/client
 
 TypeScript HTTP client for a `neleus-db serve` instance. Node 18+ or
-browsers, no runtime dependencies.
+browsers, no runtime dependencies. Signing searches (`clientKey`) needs Node
+24.6+; `verify` and receipt checks need Node and the `neleus-verify` binary.
 
 ```bash
 npm install @neleus/client

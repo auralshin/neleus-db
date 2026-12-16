@@ -11,6 +11,7 @@ use anyhow::{Result, anyhow};
 use super::{EngineHit, SearchFilter};
 use crate::commit::CommitHash;
 use crate::hash::Hash;
+use crate::manifest::SignedRequest;
 
 const MAX_BATCH: usize = 256;
 
@@ -23,6 +24,7 @@ pub(crate) struct Record {
     pub filter: SearchFilter,
     pub principal: Option<String>,
     pub hits: Vec<EngineHit>,
+    pub request: Option<SignedRequest>,
 }
 
 #[derive(Default)]

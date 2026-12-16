@@ -2,7 +2,8 @@
 //!
 //! Zero-dep by policy. Recall pinned against the exact oracle in tests;
 //! `exact_search` is also the fallback for small/filtered candidate sets.
-//! Level assignment is splitmix64(node id): same vectors -> same graph.
+//! Level assignment is integer-only over splitmix64(node id): same vectors ->
+//! same graph on every platform.
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -22,16 +23,16 @@ const BUILD_RAMP: usize = 1024;
 /// Batch size for parallel candidate search during construction.
 const BUILD_BATCH: usize = 256;
 
-/// Multiplier for geometric level assignment: 1/ln(M).
+const _: () = assert!(M.is_power_of_two());
+
+/// P(level >= l) = M^-l, the usual geometric rule, from leading zeros of
+/// splitmix64(node): no platform `ln`, so every OS builds the same graph.
 fn level_for(node: u32) -> usize {
-    // splitmix64 of the node id gives a uniform u64; deterministic by design.
     let mut x = (node as u64).wrapping_add(0x9e3779b97f4a7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
     x ^= x >> 31;
-    let u = ((x >> 11) as f64) / ((1u64 << 53) as f64); // uniform in [0,1)
-    let ml = 1.0 / (M as f64).ln();
-    (-(u.max(f64::MIN_POSITIVE)).ln() * ml) as usize
+    (x.leading_zeros() / M.trailing_zeros()) as usize
 }
 
 #[inline]
@@ -519,6 +520,20 @@ pub fn exact_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn levels_are_geometric_in_m() {
+        let n = 1u32 << 20;
+        let at_least = |l: usize| (0..n).filter(|&i| level_for(i) >= l).count() as f64;
+        for l in 1..=3 {
+            let want = f64::from(n) / (M as f64).powi(l as i32);
+            let got = at_least(l);
+            assert!(
+                (got - want).abs() < 6.0 * want.sqrt() + 1.0,
+                "level {l}: {got} vs {want}"
+            );
+        }
+    }
 
     /// Deterministic pseudo-random unit vectors.
     fn synthetic_vectors(n: usize, dim: usize) -> Vec<Vec<f32>> {

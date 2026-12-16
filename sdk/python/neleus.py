@@ -248,11 +248,35 @@ class CliTransport:
 # retrieval client (HTTP)
 
 
-class Client:
-    """Search, sessions, and proofs against a `neleus-db serve` instance."""
+def _run_verifier(binary: str, args: list[str], data: str) -> dict:
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "input"
+        path.write_text(data)
+        try:
+            r = subprocess.run([binary, *args, str(path), "--json"],
+                               capture_output=True, text=True)
+        except FileNotFoundError as e:
+            raise NeleusError(
+                f"{binary} not found; build it with `cargo build --release` "
+                "or set NELEUS_VERIFY"
+            ) from e
+    if not r.stdout.strip():
+        raise NeleusError(f"{binary} failed: {r.stderr.strip()}")
+    return json.loads(r.stdout)
 
-    def __init__(self, url: str, token: Optional[str] = None):
+
+class Client:
+    """Search, sessions, and proofs against a `neleus-db serve` instance.
+
+    With `server_key` (the server's public key hex) every search's receipt is
+    checked locally by `neleus-verify`. This SDK cannot sign requests.
+    """
+
+    def __init__(self, url: str, token: Optional[str] = None, *,
+                 server_key: Optional[str] = None, verifier: Optional[str] = None):
         self._t = HttpTransport(url, token)
+        self._server_key = server_key.strip() if server_key else None
+        self._verifier = verifier or os.environ.get("NELEUS_VERIFY", "neleus-verify")
 
     # chunk_size/overlap default server-side: it derives overlap from
     # chunk_size, and 64 is invalid below 128.
@@ -271,10 +295,26 @@ class Client:
         embedding: Optional[list[float]] = None, mode: str = "hybrid",
         top_k: int = 10, filter: Optional[dict] = None, commit: Optional[str] = None,
     ) -> dict:
-        return self._t.request("POST", "/v1/search", {
+        res = self._t.request("POST", "/v1/search", {
             "at": at, "commit": commit, "mode": mode, "query": query, "embedding": embedding,
             "top_k": top_k, "filter": filter,
         })
+        if self._server_key is not None:
+            self._check_receipt(res)
+        return res
+
+    def _check_receipt(self, res: dict) -> None:
+        receipt = res.get("receipt")
+        if receipt is None:
+            raise NeleusError("search returned no receipt; start the server with --sign-key")
+        v = _run_verifier(self._verifier, ["--public-key", self._server_key, "--receipt"],
+                          json.dumps(receipt))
+        if not v.get("valid"):
+            raise NeleusError(f"receipt: {v.get('error')}")
+        recorded = [h["chunk"] for h in v["hits"]]
+        if (v["record"] != res["audit_manifest"] or v["commit"] != res["commit"]
+                or recorded != [h["chunk"] for h in res["hits"]]):
+            raise NeleusError("the server's receipt does not match what it served")
 
     def prove(
         self, commit: str, chunk: str, *, include_content: bool = True,
@@ -288,7 +328,8 @@ class Client:
         return out["proof_cbor"]
 
     def verify(self, proof_cbor: str) -> dict:
-        return self._t.request("POST", "/v1/proofs/verify", {"proof_cbor": proof_cbor})
+        """Verify a chunk proof locally with `neleus-verify`."""
+        return _run_verifier(self._verifier, ["--chunk-proof"], proof_cbor)
 
     def session_append(
         self, head: str, session_id: str, content: str, *,

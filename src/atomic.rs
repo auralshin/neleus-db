@@ -128,6 +128,12 @@ fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()>
             path.display()
         )
     })?;
+    // A bare file name has an empty parent: the current directory.
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     create_dir_durable(parent)
         .with_context(|| format!("failed creating parent dir {}", parent.display()))?;
 

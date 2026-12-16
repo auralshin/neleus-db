@@ -29,7 +29,7 @@ content without the secret.
   key has an O(log n) membership or non-membership proof against a root.
   Session memory lives in a reserved keyspace of state.
 - **Commits**: `{parents, author, message, state_root, manifests, ...}`,
-  optionally ed25519-signed. Each commit's state also indexes every manifest
+  optionally ML-DSA-65-signed. Each commit's state also indexes every manifest
   committed so far under `__manifests__/`.
 
 ## Two planes
@@ -54,7 +54,8 @@ any past commit of a head.
 
 ## Verifiability
 
-1. **Signed commits**: ed25519 over the commit's payload hash.
+1. **Signed commits**: ML-DSA-65 (post-quantum, FIPS 204) over the commit's
+   payload hash.
 2. **Checkpoints**: an append-only, optionally signed chain per head. Each one
    links its predecessor, holds an RFC 6962 Merkle root over every
    checkpointed commit, and pins the newest retrieval record and event-log
@@ -66,8 +67,11 @@ any past commit of a head.
    ties the commit to a checkpoint.
 4. **Retrieval records**: a per-head chain (`refs/records/<head>`) with a
    gapless `seq`, kept off the commit history. Every search on a head adds
-   one. Audit bundles export a window of them with the edge records that
-   show nothing was dropped.
+   one, and each carries the Merkle spine of the record log before it. Audit
+   bundles export a window of them with one boundary record on each side and
+   a consistency proof that show nothing was dropped.
+5. **Receipts and witnesses**: a signing server returns a signed receipt for
+   each search; witnesses cosign checkpoints after checking they only grew.
 
 What a chunk proof shows is that a chunk was in the corpus at a commit. It does
 not show the chunk was retrieved; the retrieval record does that.

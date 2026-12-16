@@ -14,6 +14,8 @@ repository = "https://github.com/auralshin/neleus-db"
 # server's "no in-process TLS" stance: speak http:// to a TLS-terminating
 # proxy or an SSH tunnel for untrusted networks.
 [dependencies]
+# Signs search requests (FIPS 204); its getrandom feature supplies nonces.
+ml-dsa = "0.1.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

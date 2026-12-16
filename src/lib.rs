@@ -90,6 +90,7 @@ pub mod signing;
 pub mod state;
 pub mod sync;
 pub mod wal;
+pub mod witness;
 
 pub use blob_store::BlobStore;
 pub use checkpoint::{Checkpoint, CheckpointStore};
@@ -105,5 +106,5 @@ pub use retrieval_proof::{
     ChunkProof, ProofAnchor, prove_chunk, prove_chunk_anchored, verify_chunk_proof,
 };
 pub use session::{SessionRecord, SessionStore};
-pub use signing::{Ed25519Signer, Ed25519Verifier};
+pub use signing::{MlDsaSigner, MlDsaVerifier};
 pub use state::{StateProof, StateRoot, StateStore};

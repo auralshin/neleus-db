@@ -15,9 +15,10 @@ every existing database and proof:
 - Hash domains in `src/hash.rs` (`blob:`, `manifest:`, `manifest_leaf:`,
   `state_node:`, `commit:`, `commit_payload:`, `checkpoint:`,
   `checkpoint_payload:`, `checkpoint_leaf:`, `merkle_node:`, `merkle_root:`,
-  `index_segment:`).
+  `index_segment:`), plus `record_leaf:` and `receipt:` (`src/audit.rs`),
+  `public_key:` (`src/signing.rs`) and `cosignature:` (`src/witness.rs`).
 - On-disk shapes of `Commit`, `StateNode`/`StateManifest`, the manifest types,
-  `Checkpoint`, and the encryption envelope.
+  `Checkpoint`, receipts, witness cosignatures, and the encryption envelope.
 
 A format change needs a schema version bump; open an issue first. Do not
 update golden bytes without knowing why they changed. Replace old formats
@@ -62,7 +63,7 @@ locally; CI does not run it.
   not obvious.
 - Errors use `anyhow` with `with_context`, naming the path or hash that failed.
 - Avoid new dependencies, especially in the canonical plane.
-- Never hand-roll crypto; use the RustCrypto and dalek crates already in use.
+- Never hand-roll crypto; use the RustCrypto crates already in use.
 
 ## Security
 

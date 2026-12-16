@@ -95,7 +95,7 @@ enum Commands {
         /// admin token).
         #[arg(long)]
         no_bootstrap: bool,
-        /// ed25519 seed file (see `key generate`) used to sign audit bundles
+        /// ML-DSA-65 seed file (see `key generate`) used to sign audit bundles
         /// exported over HTTP. Without it those bundles carry only the unkeyed
         /// integrity footer, which anyone editing the file can recompute.
         #[arg(long)]
@@ -121,7 +121,7 @@ enum Commands {
         #[command(subcommand)]
         command: ErasureCommands,
     },
-    /// ed25519 signing-key management.
+    /// ML-DSA-65 signing-key management.
     Key {
         #[command(subcommand)]
         command: KeyCommands,
@@ -130,6 +130,27 @@ enum Commands {
     Checkpoint {
         #[command(subcommand)]
         command: CheckpointCommands,
+    },
+    /// Cosign a `serve` peer's latest checkpoint of a head after checking it
+    /// extends the one cosigned last (kept in --state). Run it on a schedule.
+    Witness {
+        /// Peer base URL, e.g. http://127.0.0.1:7117
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        head: String,
+        /// This witness's ML-DSA-65 seed file.
+        #[arg(long)]
+        key: PathBuf,
+        /// File holding the checkpoint cosigned last; created on first run.
+        #[arg(long)]
+        state: PathBuf,
+        /// Server public key hex; checkpoints must be signed by it.
+        #[arg(long)]
+        server_key: Option<String>,
+        /// Env var holding the bearer token (a writer key on the peer).
+        #[arg(long, default_value = "NELEUS_DB_TOKEN")]
+        token_env: String,
     },
     /// Episodic session memory with TTL.
     Session {
@@ -166,12 +187,21 @@ enum AuditCommands {
         /// Output file (convention: .nelaudit).
         #[arg(long)]
         out: PathBuf,
-        /// ed25519 seed file; signs the bundle footer.
+        /// ML-DSA-65 seed file; signs the bundle footer.
         #[arg(long)]
         sign_key: Option<PathBuf>,
         /// Checkpoint hash an auditor retained; adds a consistency proof to it.
         #[arg(long)]
         anchor: Option<String>,
+    },
+    /// Rebuild the index from scratch and re-run recorded searches; reports
+    /// any record whose hits or scores differ.
+    Replay {
+        #[arg(long)]
+        head: String,
+        /// One record; every record on the head when omitted.
+        #[arg(long)]
+        record: Option<String>,
     },
     /// Verify a bundle offline (same checks as the neleus-verify binary).
     Verify {
@@ -198,6 +228,10 @@ enum AuthCommands {
         /// Pin the key to a tenant (hard partition under '<tenant>/').
         #[arg(long)]
         tenant: Option<String>,
+        /// Client ML-DSA-65 public key (hex); every search by this key must
+        /// then be signed by that client.
+        #[arg(long)]
+        client_key: Option<String>,
     },
     RemoveKey {
         #[arg(long)]
@@ -248,7 +282,7 @@ enum ErasureCommands {
         /// request | ttl | account-closure.
         #[arg(long, default_value = "request")]
         reason: String,
-        /// ed25519 seed file to authorize the erasure record.
+        /// ML-DSA-65 seed file to authorize the erasure record.
         #[arg(long)]
         sign_key: Option<PathBuf>,
     },
@@ -263,7 +297,8 @@ enum ErasureCommands {
 
 #[derive(Debug, Subcommand)]
 enum KeyCommands {
-    /// Generate an ed25519 keypair; prints the public key, stores the seed.
+    /// Generate an ML-DSA-65 keypair: the seed at `--out`, the public key hex
+    /// at `<out>.pub`.
     Generate {
         #[arg(long)]
         out: PathBuf,
@@ -276,7 +311,7 @@ enum CheckpointCommands {
     New {
         #[arg(long)]
         head: String,
-        /// Sign the checkpoint with this ed25519 seed file.
+        /// Sign the checkpoint with this ML-DSA-65 seed file.
         #[arg(long)]
         sign_key: Option<PathBuf>,
     },
@@ -477,6 +512,9 @@ enum ManifestCommands {
         /// Hash of a chunk blob retrieved from the knowledge base for this run; may be repeated.
         #[arg(long = "retrieved-chunk")]
         retrieved_chunks: Vec<String>,
+        /// Hash of a retrieval record this run consumed; may be repeated.
+        #[arg(long = "retrieval")]
+        retrievals: Vec<String>,
         /// SDK version string, e.g. `anthropic-python/0.40.0`.
         #[arg(long)]
         sdk_version: Option<String>,
@@ -550,11 +588,11 @@ enum CommitCommands {
         message: String,
         #[arg(long = "manifest")]
         manifests: Vec<String>,
-        /// Sign the commit with this ed25519 seed file.
+        /// Sign the commit with this ML-DSA-65 seed file.
         #[arg(long)]
         sign_key: Option<PathBuf>,
     },
-    /// Verify a signed commit against an ed25519 public key.
+    /// Verify a signed commit against an ML-DSA-65 public key.
     Verify {
         hash: String,
         #[arg(long)]
@@ -693,7 +731,7 @@ enum ProofCommands {
     VerifyChunk {
         /// CBOR proof bundle produced by `proof chunk --out`.
         input: PathBuf,
-        /// Require the commit to be signed under this ed25519 public key (hex).
+        /// Require the commit to be signed under this ML-DSA-65 public key (hex).
         #[arg(long)]
         public_key: Option<String>,
     },
@@ -976,6 +1014,7 @@ fn main() -> Result<()> {
                     params_json,
                     params,
                     retrieved_chunks,
+                    retrievals,
                     sdk_version,
                     agent_id,
                     started_at,
@@ -990,6 +1029,11 @@ fn main() -> Result<()> {
                         || !inputs.is_empty()
                         || !retrieved_chunk_hashes.is_empty();
                     enforce_cli_write(&db, "runs", &head, has_provenance)?;
+                    let retrievals = retrievals
+                        .iter()
+                        .map(|s| s.parse::<Hash>())
+                        .collect::<Result<Vec<_>, _>>()?;
+                    neleus_db::audit::check_retrievals(&db, &head, &retrievals)?;
                     let blobs = db.blob_store.for_head(&head);
                     let prompt = blobs.put(&fs::read(prompt_file.clone())?)?;
 
@@ -1017,6 +1061,7 @@ fn main() -> Result<()> {
                         system_prompt,
                         model_parameters,
                         retrieved_chunks: retrieved_chunk_hashes,
+                        retrievals,
                         sdk_version,
                         agent_id,
                         trace_id: None,
@@ -1184,7 +1229,7 @@ fn main() -> Result<()> {
                         Some(key_path) => {
                             let mut db = db.clone();
                             db.commit_store.set_signer(std::sync::Arc::new(
-                                neleus_db::signing::Ed25519Signer::from_seed_file(&key_path)?,
+                                neleus_db::signing::MlDsaSigner::from_seed_file(&key_path)?,
                             ));
                             db.create_commit_at_head(&head, &author, &message, manifest_hashes)?
                         }
@@ -1200,8 +1245,7 @@ fn main() -> Result<()> {
                 }
                 CommitCommands::Verify { hash, public_key } => {
                     let h: Hash = hash.parse()?;
-                    let verifier =
-                        neleus_db::signing::Ed25519Verifier::from_public_hex(&public_key)?;
+                    let verifier = neleus_db::signing::MlDsaVerifier::from_public_hex(&public_key)?;
                     db.commit_store.verify_commit_with(h, &verifier)?;
                     emit(
                         json_output,
@@ -1437,7 +1481,7 @@ fn main() -> Result<()> {
                     let proof: neleus_db::ChunkProof = from_cbor(&bytes)?;
                     let verifier = public_key
                         .as_deref()
-                        .map(neleus_db::signing::Ed25519Verifier::from_public_hex)
+                        .map(neleus_db::signing::MlDsaVerifier::from_public_hex)
                         .transpose()?;
                     match neleus_db::retrieval_proof::verify_chunk_proof_with(
                         &proof,
@@ -1493,7 +1537,7 @@ fn main() -> Result<()> {
                     no_auth,
                     cors_origin,
                     bootstrap: !no_bootstrap,
-                    audit_signing_key: sign_key,
+                    audit_signing_key: sign_key.clone(),
                 },
             )?;
             let url = format!("http://{}/", handle.addr);
@@ -1523,9 +1567,13 @@ fn main() -> Result<()> {
                 }
             }
             eprintln!();
-            if let Some(pk) = &handle.audit_public_key {
-                eprintln!("  Audit exports       signed (ed25519)");
-                eprintln!("  Verify them with    neleus-verify <bundle> --public-key {pk} \\");
+            if let (Some(_), Some(key)) = (&handle.audit_public_key, &sign_key) {
+                let pub_path = neleus_db::signing::public_key_path(key);
+                eprintln!("  Audit exports       signed (ML-DSA-65)");
+                eprintln!(
+                    "  Verify them with    neleus-verify <bundle> --public-key \"$(cat {})\" \\",
+                    pub_path.display()
+                );
                 eprintln!("                        --require-signature");
             } else {
                 eprintln!(
@@ -1544,9 +1592,20 @@ fn main() -> Result<()> {
             }
         }
         Commands::Auth { command } => match command {
-            AuthCommands::AddKey { id, role, tenant } => {
+            AuthCommands::AddKey {
+                id,
+                role,
+                tenant,
+                client_key,
+            } => {
                 let role: neleus_db::auth::Role = role.parse()?;
+                if let Some(pk) = &client_key {
+                    neleus_db::signing::MlDsaVerifier::from_public_hex(pk)?;
+                }
                 let token = neleus_db::auth::add_key(&db_path, &id, role, tenant.as_deref())?;
+                if let Some(pk) = &client_key {
+                    neleus_db::auth::set_client_key(&db_path, &id, pk)?;
+                }
                 emit(
                     json_output,
                     serde_json::json!({"id": id, "token": token, "role": format!("{role:?}"), "tenant": tenant}),
@@ -1688,7 +1747,7 @@ fn main() -> Result<()> {
                 let engine = neleus_db::engine::Engine::open(&db_path)?;
                 enforce_cli_write(engine.db(), "erasure", "", false)?;
                 let signer = match &sign_key {
-                    Some(p) => Some(neleus_db::Ed25519Signer::from_seed_file(p)?),
+                    Some(p) => Some(neleus_db::MlDsaSigner::from_seed_file(p)?),
                     None => None,
                 };
                 let record = neleus_db::erasure::erase_subject(
@@ -1763,16 +1822,52 @@ fn main() -> Result<()> {
         Commands::Key { command } => match command {
             KeyCommands::Generate { out } => {
                 let public_hex = neleus_db::signing::generate_keypair_file(&out)?;
+                let pub_path = neleus_db::signing::public_key_path(&out);
+                let key_id = neleus_db::signing::key_id(&hex::decode(&public_hex)?);
                 emit(
                     json_output,
-                    serde_json::json!({"key_file": out, "public_key": public_hex}),
+                    serde_json::json!({
+                        "key_file": out,
+                        "public_key_file": pub_path,
+                        "key_id": key_id,
+                        "public_key": public_hex,
+                    }),
                     &format!(
-                        "public key: {public_hex}\nseed written to {}",
+                        "key id: {key_id}\npublic key written to {}\nseed written to {}",
+                        pub_path.display(),
                         out.display()
                     ),
                 )?;
             }
         },
+        Commands::Witness {
+            url,
+            head,
+            key,
+            state,
+            server_key,
+            token_env,
+        } => {
+            let token = std::env::var(&token_env).ok();
+            let signer = neleus_db::signing::MlDsaSigner::from_seed_file(&key)?;
+            let server = server_key
+                .as_deref()
+                .map(neleus_db::signing::MlDsaVerifier::from_public_hex)
+                .transpose()?;
+            let hash = neleus_db::witness::witness_round(
+                &url,
+                token.as_deref(),
+                &head,
+                &state,
+                &signer,
+                server.as_ref(),
+            )?;
+            emit(
+                json_output,
+                serde_json::json!({"head": head, "checkpoint": hash.to_string(), "key_id": signer.key_id()}),
+                &format!("cosigned checkpoint {hash} of '{head}'"),
+            )?;
+        }
         Commands::Checkpoint { command } => {
             let db = Database::open(&db_path)?;
             let store = neleus_db::CheckpointStore::new(&db);
@@ -1780,7 +1875,7 @@ fn main() -> Result<()> {
                 CheckpointCommands::New { head, sign_key } => {
                     enforce_cli_write(&db, "checkpoints", &head, false)?;
                     let signer = sign_key
-                        .map(|p| neleus_db::signing::Ed25519Signer::from_seed_file(&p))
+                        .map(|p| neleus_db::signing::MlDsaSigner::from_seed_file(&p))
                         .transpose()?;
                     let hash = store.create(&head, signer.as_ref())?;
                     emit(
@@ -1795,7 +1890,7 @@ fn main() -> Result<()> {
                     require_signatures,
                 } => {
                     let verifier = public_key
-                        .map(|p| neleus_db::signing::Ed25519Verifier::from_public_hex(&p))
+                        .map(|p| neleus_db::signing::MlDsaVerifier::from_public_hex(&p))
                         .transpose()?;
                     let report =
                         store.verify_chain(&head, verifier.as_ref(), require_signatures)?;
@@ -1849,7 +1944,7 @@ fn main() -> Result<()> {
                     anchor,
                 } => {
                     let signer = sign_key
-                        .map(|p| neleus_db::signing::Ed25519Signer::from_seed_file(&p))
+                        .map(|p| neleus_db::signing::MlDsaSigner::from_seed_file(&p))
                         .transpose()?;
                     let s = match anchor {
                         Some(a) => neleus_db::audit::export_anchored(
@@ -1884,6 +1979,37 @@ fn main() -> Result<()> {
                             out.display()
                         ),
                     )?;
+                }
+                AuditCommands::Replay { head, record } => {
+                    let record = record
+                        .map(|r| {
+                            r.parse::<Hash>()
+                                .map_err(|e| anyhow!("invalid --record: {e}"))
+                        })
+                        .transpose()?;
+                    let replays = neleus_db::audit::replay(&db_path, &head, record)?;
+                    let differ = replays.iter().filter(|r| r.mismatch.is_some()).count();
+                    let mut text = format!(
+                        "{} of {} records replay to the same hits and scores",
+                        replays.len() - differ,
+                        replays.len()
+                    );
+                    for r in replays.iter().filter(|r| r.mismatch.is_some()) {
+                        text.push_str(&format!(
+                            "\nrecord {} (seq {}): {}",
+                            r.record,
+                            r.seq,
+                            r.mismatch.as_deref().unwrap_or_default()
+                        ));
+                    }
+                    emit(
+                        json_output,
+                        serde_json::json!({"replayed": replays.len(), "differ": differ, "records": replays}),
+                        &text,
+                    )?;
+                    if differ > 0 {
+                        std::process::exit(1);
+                    }
                 }
                 AuditCommands::Verify {
                     input,

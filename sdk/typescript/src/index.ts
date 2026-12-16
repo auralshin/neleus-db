@@ -17,10 +17,19 @@ export interface Hit {
   preview: string;
 }
 
+// Server-signed statement that a search's record is on the head's chain.
+export interface Receipt {
+  head: string;
+  record: string;
+  key_id: string;
+  signature: string;
+}
+
 export interface SearchResult {
   commit: string;
   hits: Hit[];
   audit_manifest: string;
+  receipt?: Receipt | null;
 }
 
 export interface AuditRecord {
@@ -65,6 +74,40 @@ export interface ClientOptions {
   timeoutMs?: number;
   /** Override fetch (e.g. node-fetch on older Node). Defaults to global fetch. */
   fetch?: typeof fetch;
+  /** ML-DSA-65 seed hex (`neleus-db key generate`); signs every search. Node only. */
+  clientKey?: string;
+  /** Server public key hex; every search's receipt must verify under it. Node only. */
+  serverKey?: string;
+  /** `neleus-verify` binary; default `$NELEUS_VERIFY` or `neleus-verify` on PATH. */
+  verifyBin?: string;
+}
+
+// Node-only modules load on demand, so the client still loads in browsers.
+const node = (name: string): Promise<any> => import(`node:${name}`);
+
+// Seed-only PKCS#8 header for an ML-DSA-65 private key.
+const MLDSA65_SEED_PKCS8 = "3034020100300b060960864801650304031204228020";
+
+const toHex = (b: Uint8Array): string => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+
+function fromHex(s: string): Uint8Array {
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(2 * i, 2 * i + 2), 16);
+  return out;
+}
+
+async function runVerifier(bin: string, args: string[], input: string): Promise<any> {
+  const [cp, fs, os, path] = await Promise.all([node("child_process"), node("fs"), node("os"), node("path")]);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "neleus-verify-"));
+  try {
+    const file = path.join(dir, "input");
+    fs.writeFileSync(file, input);
+    const r = cp.spawnSync(bin, [...args, file, "--json"], { encoding: "utf8" });
+    if (!r.stdout) throw new NeleusError(`${bin}: ${r.error?.message ?? r.stderr}`);
+    return JSON.parse(r.stdout);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 export class Client {
@@ -72,8 +115,14 @@ export class Client {
   private token?: string;
   private timeoutMs: number;
   private fetchImpl: typeof fetch;
+  private clientKey?: string;
+  private serverKey?: string;
+  private verifyBin?: string;
 
   constructor(url: string, opts: ClientOptions = {}) {
+    this.clientKey = opts.clientKey?.trim();
+    this.serverKey = opts.serverKey?.trim();
+    this.verifyBin = opts.verifyBin;
     this.url = url.replace(/\/$/, "");
     this.token = opts.token;
     this.timeoutMs = opts.timeoutMs ?? 600_000;
@@ -169,11 +218,11 @@ export class Client {
     return this.json("POST", "/v1/commits", { head, message, manifests });
   }
 
-  search(
+  async search(
     at: string,
     opts: { query?: string; embedding?: number[]; mode?: SearchMode; topK?: number; filter?: Filter; commit?: string } = {},
   ): Promise<SearchResult> {
-    return this.json("POST", "/v1/search", {
+    const body = {
       at,
       commit: opts.commit ?? null,
       mode: opts.mode ?? "hybrid",
@@ -181,7 +230,39 @@ export class Client {
       embedding: opts.embedding ?? null,
       top_k: opts.topK ?? 10,
       filter: opts.filter ?? null,
+    };
+    if (!this.clientKey) return this.checkReceipt(await this.json("POST", "/v1/search", body));
+    const crypto = await node("crypto");
+    const request = JSON.stringify({ ...body, nonce: toHex(crypto.randomBytes(16)) });
+    const key = crypto.createPrivateKey({
+      key: fromHex(MLDSA65_SEED_PKCS8 + this.clientKey),
+      format: "der",
+      type: "pkcs8",
     });
+    const signature = toHex(crypto.sign(null, new TextEncoder().encode(request), key));
+    return this.checkReceipt(await this.json("POST", "/v1/search", { request, signature }), signature);
+  }
+
+  // With `serverKey`, the receipt must verify and name exactly what was served.
+  private async checkReceipt(res: SearchResult, signature?: string): Promise<SearchResult> {
+    if (!this.serverKey) return res;
+    if (!res.receipt) throw new NeleusError("search returned no receipt; start the server with --sign-key");
+    const v = await runVerifier(this.verifier(), ["--public-key", this.serverKey, "--receipt"], JSON.stringify(res.receipt));
+    if (!v.valid) throw new NeleusError(`receipt: ${v.error}`);
+    const recorded = (v.hits as { chunk: string }[]).map((h) => h.chunk).join();
+    if (
+      v.record !== res.audit_manifest ||
+      v.commit !== res.commit ||
+      recorded !== res.hits.map((h) => h.chunk).join() ||
+      (signature !== undefined && v.request_signature !== signature)
+    ) {
+      throw new NeleusError("the server's receipt does not match what it served");
+    }
+    return res;
+  }
+
+  private verifier(): string {
+    return this.verifyBin ?? (globalThis as any).process?.env?.NELEUS_VERIFY ?? "neleus-verify";
   }
 
   // Tenant-scoped keys must name one of their heads and pass includeContent = false.
@@ -195,8 +276,9 @@ export class Client {
     return r.proof_cbor;
   }
 
-  verify(proofCbor: string): Promise<{ valid: boolean; anchor?: string; error?: string }> {
-    return this.json("POST", "/v1/proofs/verify", { proof_cbor: proofCbor });
+  /** Verify a chunk proof locally with `neleus-verify` (Node only). */
+  verify(proofCbor: string): Promise<{ valid: boolean; anchor?: string; checkpoint?: string; error?: string }> {
+    return runVerifier(this.verifier(), ["--chunk-proof"], proofCbor);
   }
 
   // ---- state ----

@@ -68,10 +68,10 @@ ndb proof verify-chunk hit.proof
 ## 5. Sign commits and checkpoints
 
 ```bash
-ndb key generate --out agent.key            # prints the public key
+ndb key generate --out agent.key            # writes agent.key.pub, prints the key id
 ndb commit new --head main --author agent --message "..." --sign-key agent.key
 ndb checkpoint new --head main --sign-key agent.key
-ndb checkpoint verify --head main --public-key <hex> --require-signatures
+ndb checkpoint verify --head main --public-key "$(cat agent.key.pub)" --require-signatures
 ```
 
 ## 6. Session memory
@@ -105,7 +105,7 @@ See [http-api.md](http-api.md) and [policy.md](policy.md).
 
 ```bash
 ndb audit export --head main --out q1.nelaudit --sign-key agent.key
-neleus-verify q1.nelaudit --public-key <hex> --require-signature
+neleus-verify q1.nelaudit --public-key "$(cat agent.key.pub)" --require-signature
 ```
 
 ## From Rust

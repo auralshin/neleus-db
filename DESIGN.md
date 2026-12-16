@@ -82,7 +82,7 @@ height.
 
 ## Manifests
 
-Schema version 5. `DocManifest` (document, chunking spec, chunk hashes),
+Schema version 6. `DocManifest` (document, chunking spec, chunk hashes),
 `ChunkManifest` (text, byte range, optional embedding and metadata),
 `SummaryManifest`, `RunManifest` (a model call with prompt, outputs, tool
 calls, retrieved chunks, and trace lineage; model identity is as declared by
@@ -100,8 +100,9 @@ Commit { schema_version, parents, timestamp, author, message,
 ```
 
 A signature covers `commit_payload:` over the commit with `signature` and
-`payload_hash` cleared. The signature's `key_id` names its ed25519 key, so
-offline verifiers check signed commits without a store. A server started with
+`payload_hash` cleared. The signature carries its ML-DSA-65 public key, and
+`key_id` must be that key's hash, so offline verifiers check signed commits
+without a store. A server started with
 a signing key signs every commit it makes.
 
 A commit that introduces manifests writes a `__manifests__/<hash>` key for each
@@ -150,20 +151,48 @@ commit.
 ## Audit bundles
 
 `audit` exports a head's record chain over a time window as a `NELAUDIT` file:
-named entries, a BLAKE3 footer, and an optional ed25519 signature over it.
+named entries, a BLAKE3 footer, and an optional ML-DSA-65 signature over it.
 
 - `meta.json`, `summary.txt`, `retrievals.jsonl`
 - `objects/<hash>`: commit and manifest bytes
 - `checkpoints/<hash>`: the latest checkpoint only, with
   `checkpoint_inclusion` showing its commit is the last leaf of its log root
 - `pinned/<hash>`: the record that checkpoint pins
-- `edge/<hash>`: every record from the lowest pin up to the window and from the
-  window up to the highest pin, so the window is provably complete
-- with `--anchor`: `anchor/<hash>`, `anchor_inclusion`, and a consistency proof
-  from the retained checkpoint
+- `boundary/<hash>`: the record just before and just after the window. Each
+  record's `log_spine` gives the record log's root, so `records_proof`
+  (consistency from the window's log to the checkpoint's pin, or back) shows
+  the window is complete without the records between
+- `cosignatures/<witness>`: witness cosignatures of the latest checkpoint
+- with `--anchor`: `anchor/<hash>`, `anchor_inclusion`, `anchor_proof`, and
+  `anchor_records_proof` from the retained checkpoint's pin
 
 Verification needs no database or network. Against an anchor, truncation or
-re-chaining at or below the anchor's pin is rejected.
+re-chaining at or below the anchor's pin is rejected. A repeated signed
+request (same µ) is rejected as a replay.
+
+## Receipts and witnesses
+
+A server with a signing key returns a receipt with each search: the record's
+bytes and the head, signed. A client keeps its receipts and later checks them
+against a bundle (`neleus-verify --receipts`); a record missing from the
+bundle, or different from the receipt, fails. API keys with a client public
+key must sign each search request, so the record also proves who asked.
+
+A witness (`neleus-db witness`) fetches a head's latest checkpoint, checks it
+extends the one it cosigned last in both logs, and posts a cosignature.
+Witnesses never create checkpoints, so all of them cosign the same one.
+`neleus-verify --witness <key>... --quorum k` requires `k` cosignatures on
+the bundle's checkpoint.
+
+## Replay audit
+
+`audit replay` rebuilds the index from canonical objects in a scratch
+directory and re-runs each record's search with its recorded query, filter
+and top-k. Equal hits and scores show the record is what this engine version
+returns at that commit. HNSW levels and BM25 idf use integer and basic IEEE
+arithmetic only, so a rebuild should give the same bytes on every OS;
+`tests/golden.rs` pins a segment's hash and scores, and CI on Linux checks
+the pins taken on macOS.
 
 ## Erasure
 

@@ -11,9 +11,8 @@ use crate::object_store::ObjectStore;
 
 pub const MANIFEST_TAG: &[u8] = b"manifest:";
 const MANIFEST_REF_LEAF_TAG: &[u8] = b"manifest_leaf:";
-// All schema bumps are additive: older records decode with field defaults and
-// their hashes are unchanged.
-pub const MANIFEST_SCHEMA_VERSION: u32 = 5;
+// v6 made `QueryManifest::params` required; v5 records no longer decode.
+pub const MANIFEST_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkingSpec {
@@ -110,6 +109,32 @@ pub struct QueryHit {
     pub score_micro: i64,
 }
 
+/// Engine settings a search ran with, so an auditor can re-run it exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchParams {
+    /// Engine version; it pins every constant not listed here.
+    pub engine: String,
+    /// Candidates fetched per modality before merging or fusion.
+    pub fetch: u32,
+    /// Base HNSW beam width.
+    pub ef: u32,
+    pub rrf_k: u32,
+    /// Candidate sets at or below this size are scanned exactly.
+    pub exact_scan_limit: u32,
+}
+
+/// A client's ML-DSA-65 signature on its exact search request (v6+).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRequest {
+    /// FIPS 204 µ of the request under the client's key: it binds the
+    /// request bytes, whose random nonce keeps it from confirming content.
+    #[serde(with = "serde_bytes")]
+    pub mu: Vec<u8>,
+    pub key_id: String,
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
 /// Retrieval audit record: principal, query, commit, returned chunks.
 /// Content-addressed, so the audit log is itself tamper-evident.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +167,14 @@ pub struct QueryManifest {
     /// the commit graph (v5+). `None` only for the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev: Option<Hash>,
+    pub params: SearchParams,
+    /// Merkle spine over records `0..seq` (v6+): with this record's leaf it
+    /// gives the head's record-log root, so one record proves in `O(log n)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log_spine: Vec<Hash>,
+    /// The client's signature when its API key requires signed searches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<SignedRequest>,
 }
 
 /// A single AI model invocation: inputs, outputs, retrieved context, provider metadata.
@@ -172,6 +205,10 @@ pub struct RunManifest {
     /// Closes the RAG audit loop: query → chunks → prompt → output → commit (v2+).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retrieved_chunks: Vec<Hash>,
+    /// Retrieval records (QueryManifests) this run consumed (v6+), tying a
+    /// decision to the exact recorded reads behind it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retrievals: Vec<Hash>,
     /// Caller-supplied SDK identifier, e.g. `"anthropic-python/0.40.0"` (v2+).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdk_version: Option<String>,
@@ -577,6 +614,7 @@ mod tests {
             system_prompt: None,
             model_parameters: None,
             retrieved_chunks: vec![],
+            retrievals: vec![],
             sdk_version: Some("anthropic-python/0.40.0".into()),
             agent_id: Some("test-agent-v1".into()),
             trace_id: Some("trace-abc".into()),
@@ -661,6 +699,7 @@ mod tests {
             system_prompt: None,
             model_parameters: None,
             retrieved_chunks: vec![],
+            retrievals: vec![],
             sdk_version: None,
             agent_id: None,
             trace_id: None,
@@ -692,6 +731,7 @@ mod tests {
             system_prompt: None,
             model_parameters: None,
             retrieved_chunks: vec![],
+            retrievals: vec![],
             sdk_version: None,
             agent_id: None,
             trace_id: None,
@@ -725,6 +765,7 @@ mod tests {
             system_prompt: None,
             model_parameters: None,
             retrieved_chunks: vec![chunk],
+            retrievals: vec![],
             sdk_version: None,
             agent_id: None,
             trace_id: None,

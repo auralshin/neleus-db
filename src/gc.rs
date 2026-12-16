@@ -539,6 +539,15 @@ mod tests {
                 }],
                 seq: 0,
                 prev: None,
+                params: crate::manifest::SearchParams {
+                    engine: "test".into(),
+                    fetch: 10,
+                    ef: 96,
+                    rrf_k: 60,
+                    exact_scan_limit: 1024,
+                },
+                log_spine: vec![],
+                request: None,
             })
             .unwrap();
         db.create_commit_at_head("main", "t", "records", vec![summary, query])
@@ -715,6 +724,7 @@ mod tests {
                 model_parameters: None,
                 // The object hash, not a raw blob.
                 retrieved_chunks: vec![chunk_manifest],
+                retrievals: vec![],
                 sdk_version: None,
                 agent_id: None,
                 trace_id: None,

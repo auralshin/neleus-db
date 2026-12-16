@@ -1,6 +1,7 @@
 //! End-to-end: start a real `neleus-db serve` in-process and drive the
 //! client against it across every surface.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use neleus_client::{Client, DocOpts, SearchOpts};
@@ -52,7 +53,66 @@ fn serve() -> Fixture {
 }
 
 fn client(f: &Fixture) -> Client {
-    Client::with_timeout(&f.url, Some(f.token.clone()), Duration::from_secs(30))
+    Client::with_timeout(&f.url, Some(f.token.clone()), Duration::from_secs(30)).with_verifier(verifier())
+}
+
+// The client verifies by running `neleus-verify`; `$NELEUS_VERIFY` or the repo's debug build.
+fn verifier() -> PathBuf {
+    let bin = std::env::var_os("NELEUS_VERIFY").map(PathBuf::from).unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/neleus-verify")
+    });
+    assert!(
+        bin.exists(),
+        "{} missing: run `cargo build --bin neleus-verify` in the repo root first",
+        bin.display()
+    );
+    bin
+}
+
+#[test]
+fn signed_search_receipts_verify() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("db");
+    Database::init(&root).unwrap();
+    let admin = add_key(&root, "admin", Role::Admin, None).unwrap();
+    let agent = add_key(&root, "agent", Role::Reader, None).unwrap();
+    let client_key = tmp.path().join("client.key");
+    let client_pub = neleus_db::signing::generate_keypair_file(&client_key).unwrap();
+    neleus_db::auth::set_client_key(&root, "agent", &client_pub).unwrap();
+    let server_key = tmp.path().join("server.key");
+    let server_pub = neleus_db::signing::generate_keypair_file(&server_key).unwrap();
+    let handle = start(
+        Engine::open(&root).unwrap(),
+        ServerConfig {
+            addr: "127.0.0.1:0".into(),
+            audit_signing_key: Some(server_key),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let url = format!("http://{}", handle.addr);
+    Client::new(&url, Some(admin))
+        .put_document("main", "kb.md", "signed requests make a second writer", DocOpts::default())
+        .unwrap();
+    let opts = || SearchOpts {
+        query: Some("second writer".into()),
+        mode: Some("semantic".into()),
+        ..Default::default()
+    };
+    let signed = Client::new(&url, Some(agent.clone()))
+        .with_client_key(&client_key)
+        .unwrap()
+        .with_server_key(&server_pub)
+        .with_verifier(verifier());
+    let res = signed.search("main", opts()).unwrap();
+    assert!(!res.hits.is_empty() && res.receipt.is_some());
+    assert!(Client::new(&url, Some(agent)).search("main", opts()).is_err());
+    let other = add_key(&root, "other", Role::Reader, None).unwrap();
+    let wrong = Client::new(&url, Some(other))
+        .with_server_key(&client_pub)
+        .with_verifier(verifier());
+    assert!(wrong.search("main", opts()).is_err(), "receipt checked under the wrong key");
+    handle.shutdown();
 }
 
 #[test]

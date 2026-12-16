@@ -510,7 +510,7 @@ fn set_records(entries: &mut [(String, Vec<u8>)], jsonl: &str, count: usize) {
 fn write_bundle(entries: &[(String, Vec<u8>)], out: &std::path::Path) {
     let mut buf = Vec::new();
     buf.extend_from_slice(b"NELAUDIT");
-    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&4u32.to_le_bytes());
     buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for (name, data) in entries {
         buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
@@ -593,16 +593,22 @@ fn tamper_injection_trials() {
         let name = format!("objects/{manifest}");
         entries.retain(|(n, _)| *n != name);
     };
-    // Edit the record at `from` and re-hash and re-link every record above it,
-    // as an operator controlling the store can.
+    // Edit the record at `from` and re-hash, re-link and re-spine every record
+    // above it, as an operator controlling the store can.
     let rechain = |entries: &mut Vec<(String, Vec<u8>)>, recs: &mut [AuditRecord], from: u64| {
         let mut order: Vec<usize> = (0..recs.len()).collect();
         order.sort_by_key(|&k| recs[k].seq);
         let mut prev: Option<String> = None;
-        for k in order {
+        let mut spine: Vec<Hash> = Vec::new();
+        for (count, k) in order.into_iter().enumerate() {
             let r = &mut recs[k];
             if r.seq < from {
                 prev = Some(r.manifest.clone());
+                spine = merkle::spine_append(
+                    &spine,
+                    count,
+                    audit::record_leaf(r.manifest.parse().unwrap()),
+                );
                 continue;
             }
             let name = format!("objects/{}", r.manifest);
@@ -612,6 +618,7 @@ fn tamper_injection_trials() {
                 qm.principal = Some("forged".into());
             }
             qm.prev = prev.as_ref().map(|p| p.parse::<Hash>().unwrap());
+            qm.log_spine = spine.clone();
             let forged = to_cbor(&qm).unwrap();
             let hash = hash_typed(MANIFEST_TAG, &forged).to_string();
             entries.retain(|(n, _)| *n != name);
@@ -619,8 +626,25 @@ fn tamper_injection_trials() {
             r.manifest = hash.clone();
             r.principal = qm.principal.clone();
             r.prev = prev.clone();
+            spine = merkle::spine_append(&spine, count, audit::record_leaf(hash.parse().unwrap()));
             prev = Some(hash);
         }
+    };
+    // Re-prove the carried record log against the pin, as an exporter holding
+    // every record can.
+    let reprove = |entries: &mut Vec<(String, Vec<u8>)>, recs: &[AuditRecord]| {
+        let mut sorted: Vec<&AuditRecord> = recs.iter().collect();
+        sorted.sort_by_key(|r| r.seq);
+        if sorted.len() <= RECORDS || sorted.iter().enumerate().any(|(i, r)| r.seq != i as u64) {
+            return;
+        }
+        let leaves: Vec<MerkleLeaf> = sorted
+            .iter()
+            .map(|r| audit::record_leaf(r.manifest.parse().unwrap()))
+            .collect();
+        let proof = merkle::prove_consistency(&leaves, RECORDS).unwrap();
+        entries.retain(|(n, _)| n != "records_proof");
+        entries.push(("records_proof".into(), to_cbor(&proof).unwrap()));
     };
 
     // (class, expected detections out of TRIALS)
@@ -724,6 +748,7 @@ fn tamper_injection_trials() {
             if jsonl.is_empty() {
                 jsonl.push('\n');
             }
+            reprove(&mut entries, &recs);
             set_records(&mut entries, &jsonl, recs.len());
             write_bundle(&entries, &path);
             let accepted = audit::verify_bundle_anchored(&path, None, false, anchor).is_ok();
@@ -794,14 +819,26 @@ fn a13_rechain_above_pin_inside_window() {
         .unwrap()
         .1
         .clone();
+    let pin_hash = hash_typed(MANIFEST_TAG, &pin_bytes);
     let mut forged: QueryManifest = from_cbor(&pin_bytes).unwrap();
+    // A correct spine and log proof, so only the pin's time can give it away.
+    forged.log_spine = audit::spine_after(pin_hash, &forged).unwrap();
     forged.seq += 1;
     forged.executed_at = 0;
-    forged.prev = Some(hash_typed(MANIFEST_TAG, &pin_bytes));
+    forged.prev = Some(pin_hash);
     let forged_bytes = to_cbor(&forged).unwrap();
     let forged_hash = hash_typed(MANIFEST_TAG, &forged_bytes);
-    entries.retain(|(n, _)| !n.starts_with("edge/"));
-    entries.push((format!("edge/{forged_hash}"), forged_bytes));
+    let mut chain = audit::collect(engine.db(), "main", 0, u64::MAX).unwrap();
+    chain.sort_by_key(|r| r.seq);
+    let mut leaves: Vec<MerkleLeaf> = chain
+        .iter()
+        .map(|r| audit::record_leaf(r.manifest.parse().unwrap()))
+        .collect();
+    leaves.push(audit::record_leaf(forged_hash));
+    let proof = merkle::prove_consistency(&leaves, leaves.len() - 1).unwrap();
+    entries.retain(|(n, _)| !n.starts_with("boundary/") && n != "records_proof");
+    entries.push((format!("boundary/{forged_hash}"), forged_bytes));
+    entries.push(("records_proof".into(), to_cbor(&proof).unwrap()));
     set_records(&mut entries, "", 0);
     let forged_path = tmp.path().join("forged.nelaudit");
     write_bundle(&entries, &forged_path);
@@ -816,10 +853,10 @@ fn a13_rechain_above_pin_inside_window() {
     );
 }
 
-/// A15. Anchor pinned two records below the window; withhold the records
-/// between the pin and the window so the chain cannot be tied to the anchor.
+/// A15. Anchor pinned records below the window; withhold the record just
+/// before the window so its oldest records can be dropped unnoticed.
 #[test]
-fn a15_withhold_records_between_old_pin_and_window() {
+fn a15_withhold_the_record_before_the_window() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let secs = || {
         SystemTime::now()
@@ -866,48 +903,50 @@ fn a15_withhold_records_between_old_pin_and_window() {
     assert!(audit::verify_bundle_anchored(&out, None, false, anchor).is_ok());
 
     let mut entries = parse_bundle(&std::fs::read(&out).unwrap());
-    let edges_below: Vec<String> = entries
+    let before: Vec<String> = entries
         .iter()
         .filter(|(n, d)| {
-            n.starts_with("edge/")
+            n.starts_with("boundary/")
                 && neleus_db::canonical::from_cbor::<neleus_db::manifest::QueryManifest>(d)
-                    .is_ok_and(|qm| qm.seq < 4)
+                    .is_ok_and(|qm| qm.seq < 5)
         })
         .map(|(n, _)| n.clone())
         .collect();
     assert_eq!(
-        edges_below.len(),
-        2,
-        "exporter carries the chain down to the pin"
+        before.len(),
+        1,
+        "exporter carries the record before the window"
     );
-    entries.retain(|(n, _)| !edges_below.contains(n));
+    entries.retain(|(n, _)| !before.contains(n));
     let forged_path = tmp.path().join("forged.nelaudit");
     write_bundle(&entries, &forged_path);
 
     let err = audit::verify_bundle_anchored(&forged_path, None, false, anchor).unwrap_err();
-    let detected = err.to_string().contains("truncated or rewritten");
+    let detected = err
+        .to_string()
+        .contains("without the record before the window");
     record(
-        "withhold the records between an old anchor pin and the window",
+        "withhold the record before the window",
         detected,
         true,
-        "anchor pin in chain",
+        "boundary record",
     );
 }
 
 /// A14. Forge a signature trailer on an unsigned bundle; pad a signed one.
 #[test]
 fn a14_forged_trailer_and_trailing_bytes() {
-    use neleus_db::signing::{Ed25519Signer, generate_keypair_file};
+    use neleus_db::signing::{MlDsaSigner, SIGNATURE_LEN, generate_keypair_file};
 
     let (tmp, engine, _c) = fixture(1);
     let out = tmp.path().join("unsigned.nelaudit");
     audit::export(engine.db(), "main", 0, u64::MAX, &out, None).unwrap();
     let mut raw = std::fs::read(&out).unwrap();
-    let key_id = b"ed25519:forged";
+    let key_id = b"ml-dsa-65:forged";
     raw.extend_from_slice(b"SIG1");
     raw.extend_from_slice(&(key_id.len() as u32).to_le_bytes());
     raw.extend_from_slice(key_id);
-    raw.extend_from_slice(&[0u8; 64]);
+    raw.extend_from_slice(&[0u8; SIGNATURE_LEN]);
     let forged = tmp.path().join("forged-sig.nelaudit");
     std::fs::write(&forged, &raw).unwrap();
     let detected = audit::verify_bundle(&forged, None, true).is_err();
@@ -925,7 +964,7 @@ fn a14_forged_trailer_and_trailing_bytes() {
 
     let key = tmp.path().join("audit.key");
     generate_keypair_file(&key).unwrap();
-    let signer = Ed25519Signer::from_seed_file(&key).unwrap();
+    let signer = MlDsaSigner::from_seed_file(&key).unwrap();
     let signed = tmp.path().join("signed.nelaudit");
     audit::export(engine.db(), "main", 0, u64::MAX, &signed, Some(&signer)).unwrap();
     let public = signer.public_key_hex();

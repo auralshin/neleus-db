@@ -18,7 +18,10 @@ rewritten afterwards.
 - Recorded retrieval: every search appends to a hash-linked audit chain.
 - Offline proofs: state proofs, chunk proofs, and signed audit bundles, checked
   by the standalone `neleus-verify` binary.
-- Checkpoint log: signed, append-only checkpoints over a head's history.
+- Checkpoint log: signed, append-only checkpoints over a head's history,
+  with optional witness cosignatures.
+- Post-quantum signatures: commits, checkpoints, bundles, and search receipts
+  are signed with ML-DSA-65 (FIPS 204).
 - HTTP server: `serve` with API keys, reader/writer/admin roles, tenant
   isolation, and a bundled web console.
 - Policy engine: rules checked at write time, with a tamper-evident event log.

@@ -19,7 +19,7 @@ use crate::db::Database;
 use crate::engine::Engine;
 use crate::hash::Hash;
 use crate::manifest::{ChunkManifest, DocManifest, RunManifest};
-use crate::signing::{Ed25519Signer, Ed25519Verifier, sign_raw};
+use crate::signing::{MlDsaSigner, MlDsaVerifier};
 
 pub const ERASURE_SCHEMA_VERSION: u32 = 1;
 const MAX_WALK: usize = 1_000_000;
@@ -38,10 +38,10 @@ pub struct ErasureRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<String>,
     pub erased_at: u64,
-    /// ed25519 public key hex of the authorizer.
+    /// Key id of the authorizer's ML-DSA-65 key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_by: Option<String>,
-    /// Hex ed25519 signature over the record with signature fields cleared.
+    /// Hex ML-DSA-65 signature over the record with signature fields cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
 }
@@ -58,7 +58,7 @@ impl ErasureRecord {
 pub struct EraseOptions<'a> {
     pub reason: &'a str,
     pub requested_by: Option<&'a str>,
-    pub signer: Option<&'a Ed25519Signer>,
+    pub signer: Option<&'a MlDsaSigner>,
 }
 
 /// Erase a subject's content. Shreds blobs referenced *only* by that subject's
@@ -90,8 +90,8 @@ pub fn erase_subject(engine: &Engine, subject: &str, opts: EraseOptions) -> Resu
         signature: None,
     };
     if let Some(signer) = opts.signer {
-        let sig = sign_raw(signer, &record.unsigned_bytes());
-        record.signed_by = Some(signer.public_key_hex());
+        let sig = signer.sign_bytes(&record.unsigned_bytes());
+        record.signed_by = Some(signer.key_id());
         record.signature = Some(hex::encode(sig));
     }
     // Record before shredding and reindexing: a crash after the record leaves
@@ -132,7 +132,7 @@ pub fn verify_record(record: &ErasureRecord, public_key_hex: &str) -> Result<()>
         .as_ref()
         .ok_or_else(|| anyhow!("erasure record is unsigned"))?;
     let sig = hex::decode(sig).map_err(|_| anyhow!("erasure signature is not hex"))?;
-    Ed25519Verifier::from_public_hex(public_key_hex)?.verify_raw(&record.unsigned_bytes(), &sig)
+    MlDsaVerifier::from_public_hex(public_key_hex)?.verify_raw(&record.unsigned_bytes(), &sig)
 }
 
 /// A run's own content blobs (PII). Excludes `retrieved_chunks`: those are
@@ -295,6 +295,7 @@ mod tests {
             system_prompt: None,
             model_parameters: None,
             retrieved_chunks: vec![],
+            retrievals: vec![],
             sdk_version: None,
             agent_id: None,
             trace_id: None,
@@ -371,7 +372,7 @@ mod tests {
 
         let key = tmp.path().join("erase.key");
         let pubhex = generate_keypair_file(&key).unwrap();
-        let signer = Ed25519Signer::from_seed_file(&key).unwrap();
+        let signer = MlDsaSigner::from_seed_file(&key).unwrap();
 
         let rec = erase_subject(
             &engine,
