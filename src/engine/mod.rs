@@ -15,7 +15,8 @@ pub mod writer;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,7 @@ use crate::commit::CommitHash;
 use crate::db::Database;
 use crate::encryption::EncryptionRuntime;
 use crate::hash::{Hash, hash_typed};
+use crate::lock::{FlockGuard, flock_exclusive, flock_shared};
 use crate::manifest::{QueryHit, QueryManifest, SearchParams, SignedRequest};
 
 pub use segment::{ChunkInput, IndexSegment, SearchFilter, SegmentHit};
@@ -39,6 +41,8 @@ const MERGE_THRESHOLD: usize = 8;
 
 /// Cap on ancestry walks when looking for an indexed ancestor.
 const MAX_CHAIN_WALK: usize = 10_000;
+/// An erasure rebuild can hold the index lock this long.
+const INDEX_LOCK_WAIT: Duration = Duration::from_secs(600);
 
 /// RRF constant (standard value from the literature).
 const RRF_K: f32 = 60.0;
@@ -100,9 +104,8 @@ pub struct Engine {
     encryption: Option<Arc<EncryptionRuntime>>,
     segments: RwLock<HashMap<Hash, Arc<IndexSegment>>>,
     heads: RwLock<HashMap<CommitHash, Arc<Vec<Hash>>>>,
-    /// Serializes erasure's segment-file deletion against segment reads:
-    /// readers take it shared, `reindex_all_heads` takes it exclusive.
-    index_gate: RwLock<()>,
+    /// Last erasure marker seen; a change means the caches may hold erased text.
+    epoch: Mutex<Vec<u8>>,
     recorder: recorder::Recorder,
 }
 
@@ -116,7 +119,7 @@ impl Engine {
             encryption,
             segments: RwLock::new(HashMap::new()),
             heads: RwLock::new(HashMap::new()),
-            index_gate: RwLock::new(()),
+            epoch: Mutex::new(Vec::new()),
             recorder: recorder::Recorder::default(),
         }
     }
@@ -397,8 +400,51 @@ impl Engine {
 
     // ---------- build ----------
 
+    /// Cross-process: index readers and builders share it, erasure excludes them.
+    fn lock_index(&self, exclusive: bool) -> Result<FlockGuard> {
+        // The turnstile keeps a stream of readers from starving erasure.
+        let _turn = flock_exclusive(self.index_root.join("turn.lock"), INDEX_LOCK_WAIT)?;
+        let path = self.index_root.join("lock");
+        if exclusive {
+            flock_exclusive(path, INDEX_LOCK_WAIT)
+        } else {
+            flock_shared(path, INDEX_LOCK_WAIT)
+        }
+    }
+
+    /// Drop every cache that can hold content if anyone has erased since last call.
+    pub(crate) fn sync_erasure(&self) -> Result<()> {
+        let path = self.index_root.join("epoch");
+        let epoch = match fs::read(&path) {
+            Ok(epoch) => epoch,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let mut seen = self.epoch.lock().expect("epoch poisoned");
+        if *seen != epoch {
+            self.heads.write().expect("head cache poisoned").clear();
+            self.segments
+                .write()
+                .expect("segment cache poisoned")
+                .clear();
+            self.db.blob_store.forget();
+            *seen = epoch;
+        }
+        Ok(())
+    }
+
     /// Build delta segments for any unindexed suffix of the first-parent chain.
     pub fn ensure_indexed(&self, commit: CommitHash) -> Result<()> {
+        self.sync_erasure()?;
+        if self.cached_segment_set(commit).is_some() {
+            return Ok(());
+        }
+        let _lock = self.lock_index(false)?;
+        self.sync_erasure()?;
+        self.ensure_indexed_locked(commit)
+    }
+
+    fn ensure_indexed_locked(&self, commit: CommitHash) -> Result<()> {
         if self.read_head(commit)?.is_some() {
             return Ok(());
         }
@@ -465,27 +511,28 @@ impl Engine {
         Ok(())
     }
 
-    /// Discard every segment/head and rebuild each head from canonical. Used
-    /// after erasure: deleting the old segments removes the only derived copies
-    /// of erased chunk text/vectors, and the rebuild skips the shredded blobs.
-    pub fn reindex_all_heads(&self) -> Result<()> {
-        // Exclusive gate: no reader may be mid-load while we delete segments.
-        let _gate = self.index_gate.write().expect("index gate poisoned");
+    /// Shred erased blobs and, if any fed the index, rebuild every head so the
+    /// derived copies of their text and vectors go too.
+    pub(crate) fn erase_blobs(&self, blobs: &[Hash], reindex: bool) -> Result<()> {
+        let _lock = self.lock_index(true)?;
+        self.db.blob_store.shred(blobs, true)?;
+        // Tells other open engines to drop their caches.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        crate::atomic::write_atomic(&self.index_root.join("epoch"), &stamp.to_le_bytes())?;
+        self.sync_erasure()?;
+        if !reindex {
+            return Ok(());
+        }
         for sub in ["segments", "heads"] {
             let dir = self.index_root.join(sub);
             if dir.exists() {
                 std::fs::remove_dir_all(&dir)?;
             }
         }
-        // Drop cached heads/segments or `ensure_indexed` would early-return on
-        // the stale head and keep serving the pre-erasure segments.
-        self.heads.write().expect("head cache poisoned").clear();
-        self.segments
-            .write()
-            .expect("segment cache poisoned")
-            .clear();
         for (_, tip) in self.db.refs.list_heads()? {
-            self.ensure_indexed(tip)?;
+            self.ensure_indexed_locked(tip)?;
         }
         Ok(())
     }
@@ -628,14 +675,25 @@ impl Engine {
     // ---------- query ----------
 
     fn segment_set(&self, commit: CommitHash) -> Result<Vec<Arc<IndexSegment>>> {
-        // Shared gate: block erasure's segment-file deletion until every segment
-        // is loaded into an Arc; past this point the search is memory-only.
-        let _gate = self.index_gate.read().expect("index gate poisoned");
-        self.ensure_indexed(commit)?;
+        self.sync_erasure()?;
+        if let Some(set) = self.cached_segment_set(commit) {
+            return Ok(set);
+        }
+        let _lock = self.lock_index(false)?;
+        self.sync_erasure()?;
+        self.ensure_indexed_locked(commit)?;
         let set = self
             .read_head(commit)?
             .ok_or_else(|| anyhow!("index build for {} produced no head manifest", commit))?;
         set.iter().map(|&h| self.load_segment(h)).collect()
+    }
+
+    /// Memory only, so it needs no lock.
+    fn cached_segment_set(&self, commit: CommitHash) -> Option<Vec<Arc<IndexSegment>>> {
+        let heads = self.heads.read().expect("head cache poisoned");
+        let segments = self.segments.read().expect("segment cache poisoned");
+        let set = heads.get(&commit)?;
+        set.iter().map(|h| segments.get(h).cloned()).collect()
     }
 
     /// Merge per-segment results: newest segment wins per chunk, then sort.
@@ -826,12 +884,7 @@ impl Engine {
         let fetch = top_k.saturating_mul(FUSION_FETCH).max(top_k);
         // Index once, then run both modalities concurrently: reads over
         // immutable segments, so hybrid pays max(bm25, vector) not the sum.
-        // Scoped so the read gate releases before the per-modality segment_set
-        // calls re-acquire it (a held read lock would block their threads).
-        {
-            let _gate = self.index_gate.read().expect("index gate poisoned");
-            self.ensure_indexed(commit)?;
-        }
+        self.ensure_indexed(commit)?;
         let (semantic, vector) = std::thread::scope(|s| {
             let semantic = query.map(|q| {
                 s.spawn(move || self.search_semantic_unrecorded(commit, q, fetch, filter))

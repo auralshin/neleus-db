@@ -38,6 +38,16 @@ impl Drop for FlockGuard {
 
 #[cfg(unix)]
 pub fn flock_exclusive(path: impl AsRef<Path>, timeout: Duration) -> Result<FlockGuard> {
+    flock(path, libc::LOCK_EX, timeout)
+}
+
+#[cfg(unix)]
+pub fn flock_shared(path: impl AsRef<Path>, timeout: Duration) -> Result<FlockGuard> {
+    flock(path, libc::LOCK_SH, timeout)
+}
+
+#[cfg(unix)]
+fn flock(path: impl AsRef<Path>, mode: libc::c_int, timeout: Duration) -> Result<FlockGuard> {
     use std::os::unix::io::AsRawFd;
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
@@ -53,7 +63,7 @@ pub fn flock_exclusive(path: impl AsRef<Path>, timeout: Duration) -> Result<Floc
     let deadline = SystemTime::now() + timeout;
     loop {
         // SAFETY: fd is valid; LOCK_NB makes this non-blocking.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) };
         if rc == 0 {
             return Ok(FlockGuard { file });
         }

@@ -98,13 +98,7 @@ pub fn erase_subject(engine: &Engine, subject: &str, opts: EraseOptions) -> Resu
     // blobs that `covers()` already treats as erased, never missing blobs with
     // no record; the rebuild relies on the same event to skip them.
     crate::events::append(&db.root, "erasure", serde_json::to_value(&record)?)?;
-    db.blob_store.shred(&blobs, true)?;
-
-    // Shredded chunk text/vectors still live as derived copies in index
-    // segments; rebuild every head so they physically drop out.
-    if touched_index {
-        engine.reindex_all_heads()?;
-    }
+    engine.erase_blobs(&blobs, touched_index)?;
     Ok(record)
 }
 
@@ -586,7 +580,7 @@ mod tests {
             .unwrap();
 
         // Readers hammer search while one thread erases a subject (deleting +
-        // rebuilding every segment). The index gate must keep each read
+        // rebuilding every segment). The index lock must keep each read
         // consistent — never a mid-delete "missing CAS object".
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -628,5 +622,74 @@ mod tests {
             !engine.db().blob_store.exists(u3_chunk),
             "u3's chunk shredded"
         );
+    }
+
+    #[test]
+    fn erasure_by_another_process_reaches_an_open_engine() {
+        use crate::engine::SearchFilter;
+        use crate::manifest::{ChunkMetadata, ChunkingSpec};
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        // Two engines on one directory stand in for `serve` and the CLI.
+        let server = Engine::open(&root).unwrap();
+        let cli = Engine::open(&root).unwrap();
+
+        let ingest = |subject: &str, text: &str| {
+            let meta = ChunkMetadata {
+                subject: Some(subject.into()),
+                ..Default::default()
+            };
+            let spec = ChunkingSpec {
+                method: "fixed".into(),
+                chunk_size: 64,
+                overlap: 0,
+            };
+            let (doc, commit) = server
+                .put_document("main", "kb", text.as_bytes(), spec, Some(meta), "agent")
+                .unwrap();
+            let manifest = server.db().manifest_store.get_doc_manifest(doc).unwrap();
+            (manifest.chunks[0], commit)
+        };
+        let find = |engine: &Engine, commit, q: &str| {
+            engine
+                .search_hybrid_unrecorded(commit, Some(q), None, 5, &SearchFilter::default())
+                .unwrap()
+        };
+        let erase = |engine: &Engine, subject: &str| {
+            let opts = EraseOptions {
+                reason: "request",
+                requested_by: None,
+                signer: None,
+            };
+            erase_subject(engine, subject, opts).unwrap();
+        };
+
+        let (alice, _) = ingest("alice", "alice has a rare diabetes diagnosis");
+        let (_, commit) = ingest("bob", "bob enjoys mountain hiking trips");
+        assert!(!find(&server, commit, "diabetes").is_empty());
+        server.db().blob_store.get(alice).unwrap();
+
+        erase(&cli, "alice");
+
+        assert!(
+            find(&server, commit, "diabetes").is_empty(),
+            "open engine still serves erased text"
+        );
+
+        // A later write and rebuild must not bring the text back.
+        let (_, commit) = ingest("carol", "carol collects old stamps");
+        assert!(
+            server.db().blob_store.get(alice).is_err(),
+            "open engine still has the erased blob"
+        );
+        erase(&server, "bob");
+        let fresh = Engine::open(&root).unwrap();
+        assert!(find(&fresh, commit, "diabetes").is_empty());
+        for entry in std::fs::read_dir(root.join("index").join("segments")).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            assert!(!bytes.windows(8).any(|w| w == b"diabetes"));
+        }
     }
 }

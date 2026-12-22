@@ -196,6 +196,12 @@ impl BlobStore {
         Ok(payload)
     }
 
+    /// Drop cached plaintext and pack indexes after another process shredded.
+    pub(crate) fn forget(&self) {
+        *self.cache.write().expect("blob cache poisoned") = BlobCache::default();
+        self.cas.refresh_packs();
+    }
+
     pub fn refresh_packs(&self) {
         self.cas.refresh_packs();
     }

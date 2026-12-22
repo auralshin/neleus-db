@@ -78,7 +78,10 @@ fn handle(engine: &Engine, head: &str, msg: &Value) -> Option<Value> {
             if !tools().iter().any(|t| t["name"] == name) {
                 return Some(error(id, -32602, &format!("unknown tool '{name}'")));
             }
-            let (text, failed) = match call(engine, head, name, args) {
+            let (text, failed) = match engine
+                .sync_erasure()
+                .and_then(|()| call(engine, head, name, args))
+            {
                 Ok(v) => (v.to_string(), false),
                 Err(e) => (e.to_string(), true),
             };
