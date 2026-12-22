@@ -959,6 +959,8 @@ fn filter_from(v: &Value) -> Result<SearchFilter> {
 }
 
 fn route(state: &ServerState, req: &Request) -> Result<Response> {
+    // A CLI erasure must reach this process before it reads anything.
+    state.engine.sync_erasure()?;
     let engine = &state.engine;
     let db = engine.db();
 
