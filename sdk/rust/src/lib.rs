@@ -286,9 +286,18 @@ impl Client {
     }
 
     pub fn blob_put(&self, bytes: &[u8]) -> Result<String, Error> {
-        let raw = self
-            .http
-            .request("POST", "/v1/blobs", Some("application/octet-stream"), Some(bytes))?;
+        self.blob_put_at("main", bytes)
+    }
+
+    /// Store content for `head`; a run reads only content stored for its own.
+    pub fn blob_put_at(&self, head: &str, bytes: &[u8]) -> Result<String, Error> {
+        let raw = self.http.send(
+            "POST",
+            "/v1/blobs",
+            Some("application/octet-stream"),
+            Some(bytes),
+            Some(head),
+        )?;
         let v: serde_json::Value = serde_json::from_slice(&raw)?;
         Ok(v["hash"].as_str().unwrap_or_default().to_string())
     }
@@ -535,12 +544,14 @@ impl Run<'_> {
         self.retrieved.extend_from_slice(hashes);
         self
     }
+    /// Stored for the head set so far: call `head` first.
     pub fn input(mut self, content: &[u8]) -> Result<Self, Error> {
-        self.inputs.push(self.client.blob_put(content)?);
+        self.inputs.push(self.client.blob_put_at(&self.head, content)?);
         Ok(self)
     }
+    /// Stored for the head set so far: call `head` first.
     pub fn output(mut self, content: &[u8]) -> Result<Self, Error> {
-        self.outputs.push(self.client.blob_put(content)?);
+        self.outputs.push(self.client.blob_put_at(&self.head, content)?);
         Ok(self)
     }
     pub fn message(mut self, msg: &str) -> Self {

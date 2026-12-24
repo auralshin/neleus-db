@@ -194,10 +194,10 @@ class HttpTransport:
         except urllib.error.URLError as e:
             raise NeleusError(f"cannot reach neleus-db at {self.url}: {e.reason}") from e
 
-    def blob_put(self, content: bytes) -> str:
+    def blob_put(self, content: bytes, head: str = "main") -> str:
         req = urllib.request.Request(
             self.url + "/v1/blobs", data=content, method="POST",
-            headers={"content-type": "application/octet-stream"},
+            headers={"content-type": "application/octet-stream", "x-neleus-head": head},
         )
         if self.token:
             req.add_header("authorization", f"Bearer {self.token}")
@@ -206,6 +206,8 @@ class HttpTransport:
                 return json.loads(resp.read())["hash"]
         except urllib.error.HTTPError as e:
             _raise_http(e.code, "/v1/blobs", e.read().decode(errors="replace"))
+        except urllib.error.URLError as e:
+            raise NeleusError(f"cannot reach neleus-db at {self.url}: {e.reason}") from e
 
     def put_run(self, fields: dict) -> tuple[str, Optional[str]]:
         out = self.request("POST", "/v1/runs", fields)
@@ -232,11 +234,11 @@ class CliTransport:
                 "neleus-db binary not found on PATH; build with `cargo build --release`"
             ) from e
 
-    def blob_put(self, content: bytes) -> str:
+    def blob_put(self, content: bytes, head: str = "main") -> str:
         with tempfile.NamedTemporaryFile() as f:
             f.write(content)
             f.flush()
-            return self.cli(["blob", "put", f.name])["hash"]
+            return self.cli(["blob", "put", f.name, "--head", head])["hash"]
 
     def put_run(self, fields: dict) -> tuple[str, Optional[str]]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -491,11 +493,11 @@ class AgentRun:
 
     def input(self, content: str | bytes) -> "AgentRun":
         """Store an input blob immediately; partial runs stay recoverable."""
-        self._input_hashes.append(self._t.blob_put(_to_bytes(content)))
+        self._input_hashes.append(self._t.blob_put(_to_bytes(content), self._head))
         return self
 
     def output(self, content: str | bytes) -> "AgentRun":
-        self._output_hashes.append(self._t.blob_put(_to_bytes(content)))
+        self._output_hashes.append(self._t.blob_put(_to_bytes(content), self._head))
         return self
 
     def retrieved_chunks(self, chunk_hashes: list[str]) -> "AgentRun":

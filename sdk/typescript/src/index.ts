@@ -169,8 +169,9 @@ export class Client {
     this.fetchImpl = f;
   }
 
-  private async req(method: string, path: string, body?: unknown, raw?: BodyInit): Promise<Response> {
+  private async req(method: string, path: string, body?: unknown, raw?: BodyInit, head?: string): Promise<Response> {
     const headers: Record<string, string> = {};
+    if (head) headers["x-neleus-head"] = head;
     if (this.token) headers.authorization = `Bearer ${this.token}`;
     let payload: BodyInit | undefined = raw;
     if (body !== undefined) {
@@ -228,9 +229,10 @@ export class Client {
     return new TextDecoder().decode(await this.blobGet(hash));
   }
 
-  async blobPut(bytes: Uint8Array | string): Promise<string> {
+  /** `head` is the head the content is for; a run reads only content stored for its own. */
+  async blobPut(bytes: Uint8Array | string, head?: string): Promise<string> {
     const data = typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes;
-    const res = await this.req("POST", "/v1/blobs", undefined, data as BodyInit);
+    const res = await this.req("POST", "/v1/blobs", undefined, data as BodyInit, head);
     return ((await res.json()) as { hash: string }).hash;
   }
 
@@ -513,12 +515,17 @@ export class Run {
     this.failure = kind;
     return this;
   }
+  /** `error(kind)`, unless a class is already set. */
+  failedAs(kind: string): this {
+    this.failure ??= kind;
+    return this;
+  }
   async input(content: string): Promise<this> {
-    this.inputs.push(await this.client.blobPut(content));
+    this.inputs.push(await this.client.blobPut(content, this.opts.head));
     return this;
   }
   async output(content: string): Promise<this> {
-    this.outputs.push(await this.client.blobPut(content));
+    this.outputs.push(await this.client.blobPut(content, this.opts.head));
     return this;
   }
 
@@ -567,8 +574,8 @@ export async function withRun(
   try {
     await fn(run);
   } catch (e) {
-    // The caller's error wins over a failed commit.
-    await run.error(e instanceof Error ? e.name : "error").commit().catch(() => {});
+    // The caller's error wins over a failed commit; a class the caller set wins over the thrown one's.
+    await run.failedAs(e instanceof Error ? e.constructor.name : "error").commit().catch(() => {});
     throw e;
   }
   return run.commit();

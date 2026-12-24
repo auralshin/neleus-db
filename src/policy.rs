@@ -430,7 +430,9 @@ pub fn enforce_write(db: &Database, ctx: &WriteContext) -> Result<()> {
             continue;
         }
         let enforced = policy.mode == Mode::Enforce;
-        if (enforced || !policy.rule.is_global())
+        // A merge follows the peer's event log; an entry of our own forks it.
+        if ctx.op != "pack"
+            && (enforced || !policy.rule.is_global())
             && let Ok(event) = crate::events::append(
                 &db.root,
                 "policy.violation",

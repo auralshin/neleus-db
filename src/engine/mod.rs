@@ -126,7 +126,7 @@ impl Engine {
         }
     }
 
-    /// Decoded runs by hash; a run never changes, so entries never go stale.
+    /// Decoded runs by hash; cleared when an erasure is seen.
     pub(crate) fn run_cache(&self) -> &RwLock<HashMap<Hash, Arc<crate::runs::Info>>> {
         &self.runs
     }
@@ -436,6 +436,7 @@ impl Engine {
                 .expect("segment cache poisoned")
                 .clear();
             self.db.blob_store.forget();
+            self.runs.write().expect("run cache poisoned").clear();
             *seen = epoch;
         }
         Ok(())

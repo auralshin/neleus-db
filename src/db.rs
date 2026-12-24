@@ -403,6 +403,12 @@ impl Database {
         logged: &[(Hash, Vec<String>)],
         now: u64,
     ) -> Result<Hash> {
+        // A commit is two ref writes; another process between them would see
+        // the state ref ahead of the head and take it for a staged write.
+        let _commit_lock = flock_exclusive(
+            self.root.join("meta").join("commit.lock"),
+            Duration::from_secs(10),
+        )?;
         for attempt in 0..DEFAULT_CAS_RETRIES {
             let parent = self.refs.head_get(head)?;
             let parents = parent.into_iter().collect::<Vec<_>>();
@@ -484,22 +490,10 @@ impl Database {
                 .refs
                 .state_compare_and_set(head, staged_before, state_root)?
             {
-                // Either a peer committed (advancing both head + state ref),
-                // in which case we should retry against the new parent — or
-                // someone staged work without committing, in which case
-                // landing this commit would silently roll their work back.
-                // Distinguish by re-reading the head: if it moved, retry;
-                // otherwise fail loudly so the caller can react.
-                let parent_now = self.refs.head_get(head)?;
-                if parent_now != parent {
-                    cas_backoff(attempt);
-                    continue;
-                }
-                return Err(anyhow::anyhow!(
-                    "concurrent state advance on head '{}': staged state changed during commit; \
-                     refusing to overwrite. Retry the commit against the updated state.",
-                    head
-                ));
+                // A staged write landed since the snapshot. Commits hold the
+                // lock, so the next pass builds on it and overwrites nothing.
+                cas_backoff(attempt);
+                continue;
             }
 
             if self.refs.head_compare_and_set(head, parent, candidate)? {

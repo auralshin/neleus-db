@@ -135,7 +135,7 @@ before the subcommand; `--where key=value` repeats.
 ## audit
 
 - `audit log --head <h> [--from <unix>] [--to <unix>]`: List retrieval records.
-- `audit export --head <h> --out <file> [--from] [--to] [--sign-key <seed>] [--anchor <checkpoint>]`: Write a `.nelaudit` bundle; `--anchor` adds a consistency proof from a retained checkpoint.
+- `audit export --head <h> --out <file> [--from] [--to] [--sign-key <seed>] [--anchor <checkpoint>]`: Write a `.nelaudit` bundle; `--anchor` adds a consistency proof from a retained checkpoint. Reads the head's whole record log and stops at 1,000,000 records; so does witnessing.
 - `audit verify <input> [--public-key <hex>] [--require-signature] [--anchor <checkpoint>]`: Verify a bundle offline, same as `neleus-verify`.
 - `audit replay --head <h> [--record <hash>]`: Rebuild the index from scratch and re-run recorded searches; exits 1 if any differ.
 
@@ -220,7 +220,8 @@ counted apart, as signed but not tied to its record. `--quorum`
 defaults to every `--witness`. With `--chunk-proof`, `--anchor` requires the
 proof to be anchored in that checkpoint.
 
-Needs no database or network. Prints `VERIFIED: ...` and exits 0, or
-`INVALID: ...` and exits 1. The report includes `commits_signed` and
+Needs no database or network. Prints `VERIFIED: ...` (`VALID: ...` for a
+report) and exits 0, or `INVALID: ...` and exits 1; a usage error exits 2.
+`--report` takes only `--public-key`, `--require-signature` and `--json`. The report includes `commits_signed` and
 `commit_keys` (keys that signed carried commits); compare those with the keys
 you trust.

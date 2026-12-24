@@ -234,3 +234,65 @@ fn multiprocess_commit_contention_keeps_linear_head_history() -> Result<()> {
     assert_eq!(count, 24);
     Ok(())
 }
+
+#[test]
+fn multiprocess_run_commits_all_land() -> Result<()> {
+    const CHILDREN: usize = 4;
+    const RUNS: usize = 6;
+    let tmp = TempDir::new()?;
+    let db_root = tmp.path().join("db");
+    Database::init(&db_root)?;
+
+    let mut started = Vec::new();
+    for child in 0..CHILDREN {
+        let gate = make_pipe()?;
+        // SAFETY: as above; the child runs isolated logic and exits.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(anyhow!("fork failed: {}", Error::last_os_error()));
+        }
+        if pid == 0 {
+            close_fd(gate[1]);
+            let run = (|| -> Result<()> {
+                wait_for_start(gate[0])?;
+                let engine = neleus_db::Engine::open(&db_root)?;
+                for i in 0..RUNS {
+                    let v = serde_json::json!({"model": "m", "prompt": format!("{child}-{i}")});
+                    // A staged write from one process lands inside another's commit.
+                    let key = format!("k/{child}-{i}");
+                    engine
+                        .db()
+                        .state_set_at_head("main", key.as_bytes(), b"v")?;
+                    let run = neleus_db::runs::build(engine.db(), "main", &v, 1)?;
+                    neleus_db::runs::record(&engine, "main", "t", "m", &[run], true)?;
+                }
+                Ok(())
+            })();
+            child_exit(run);
+        }
+        close_fd(gate[0]);
+        started.push((pid, gate[1]));
+    }
+    for (_, gate) in &started {
+        send_start(*gate)?;
+        close_fd(*gate);
+    }
+    for (pid, _) in &started {
+        wait_child_ok(*pid)?;
+    }
+
+    let engine = neleus_db::Engine::open(&db_root)?;
+    let listed = neleus_db::runs::list(&engine, "main", &serde_json::json!({"limit": 1000}))?;
+    assert_eq!(
+        listed["covered"]["runs_at_commit"],
+        (CHILDREN * RUNS) as u64
+    );
+    let root = engine.db().resolve_state_root("main")?;
+    for child in 0..CHILDREN {
+        for i in 0..RUNS {
+            let key = format!("k/{child}-{i}");
+            assert!(engine.db().state_store.get(root, key.as_bytes())?.is_some());
+        }
+    }
+    Ok(())
+}

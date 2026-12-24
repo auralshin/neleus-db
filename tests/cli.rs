@@ -345,3 +345,87 @@ fn cli_rejects_bad_invocation() {
         .unwrap();
     assert!(!out.status.success(), "unknown subcommand must fail");
 }
+
+#[test]
+fn runs_and_hook_commands_refuse_what_they_cannot_honour() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("db");
+    let dbs = db.to_str().unwrap();
+    ok(&["db", "init", dbs]);
+    let run = |bin: &str, args: &[&str]| Command::new(bin).args(args).output().unwrap();
+    let neleus = |args: &[&str]| run(bin(), args);
+    let verify = |args: &[&str]| run(env!("CARGO_BIN_EXE_neleus-verify"), args);
+
+    let runf = tmp.path().join("run.json");
+    std::fs::write(&runf, br#"{"model":"m","prompt":"p","trace_id":"t1"}"#).unwrap();
+    ok(&["--db", dbs, "runs", "put", "--file", runf.to_str().unwrap()]);
+
+    // A mistyped filter is an error, not every run.
+    let typo = neleus(&["--db", dbs, "runs", "list", "--where", "statsu=error"]);
+    assert!(!typo.status.success());
+
+    // An unsigned report passes on its own and fails when a signature is required.
+    let report = tmp.path().join("t1.html");
+    let reports = report.to_str().unwrap();
+    ok(&[
+        "--db", dbs, "runs", "report", "--trace", "t1", "--out", reports,
+    ]);
+    assert!(verify(&["--report", reports]).status.success());
+    let required = verify(&["--report", reports, "--require-signature"]);
+    assert_eq!(required.status.code(), Some(1));
+    let anchored = verify(&["--report", reports, "--anchor", "00"]);
+    assert_eq!(anchored.status.code(), Some(2));
+
+    // A signed commit makes the report pass the signature check, for its key only.
+    let key = tmp.path().join("k");
+    let keys = key.to_str().unwrap();
+    ok(&["key", "generate", "--out", keys]);
+    ok(&[
+        "--db",
+        dbs,
+        "commit",
+        "new",
+        "--head",
+        "main",
+        "--author",
+        "a",
+        "--message",
+        "m",
+        "--sign-key",
+        keys,
+    ]);
+    ok(&[
+        "--db", dbs, "runs", "report", "--trace", "t1", "--out", reports,
+    ]);
+    let public = std::fs::read_to_string(tmp.path().join("k.pub")).unwrap();
+    let signed = verify(&[
+        "--report",
+        reports,
+        "--public-key",
+        public.trim(),
+        "--require-signature",
+    ]);
+    assert!(signed.status.success(), "{signed:?}");
+    let other = "00".repeat(public.trim().len() / 2);
+    let wrong = verify(&["--report", reports, "--public-key", &other]);
+    assert_eq!(wrong.status.code(), Some(1));
+
+    // A settings file of another shape is refused whole and left as it was.
+    let settings = tmp.path().join("settings.json");
+    let settingss = settings.to_str().unwrap();
+    std::fs::write(&settings, br#"{"hooks":[],"keep":1}"#).unwrap();
+    let odd = neleus(&["--db", dbs, "hook", "install", "--settings", settingss]);
+    assert_eq!(odd.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read(&settings).unwrap(),
+        br#"{"hooks":[],"keep":1}"#
+    );
+
+    // Installing twice changes nothing the second time, and keeps what was there.
+    std::fs::write(&settings, br#"{"keep":1}"#).unwrap();
+    ok(&["--db", dbs, "hook", "install", "--settings", settingss]);
+    let once = std::fs::read(&settings).unwrap();
+    assert!(String::from_utf8_lossy(&once).contains("\"keep\": 1"));
+    ok(&["--db", dbs, "hook", "install", "--settings", settingss]);
+    assert_eq!(std::fs::read(&settings).unwrap(), once);
+}

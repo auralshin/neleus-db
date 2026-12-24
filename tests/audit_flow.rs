@@ -314,8 +314,7 @@ fn window_exports_carry_their_edges() {
         r.iter().map(|r| r.executed_at).collect()
     };
     assert!(times.windows(2).all(|w| w[0] <= w[1]));
-    let (t0, t1, t2) = (times[0], times[2], times[4]);
-    assert!(t0 < t1 && t1 < t2);
+    assert!(times[1] < times[2] && times[3] < times[4]);
 
     let verify = |from: u64, to: u64, drop: &str| {
         let out = tmp.path().join("w.nelaudit");
@@ -326,17 +325,20 @@ fn window_exports_carry_their_edges() {
         rebuild_without(&raw, None, drop, &cut);
         (has_boundary, audit::verify_bundle(&cut, None, false))
     };
+    // Each window runs from its first record's second to its last, so two
+    // records of one epoch landing in different seconds change nothing.
     // Middle window: needs the record before it; the pin is inside it.
-    assert!(verify(t1, t1, "").1.is_ok());
-    assert!(verify(t1, t1, "boundary/").1.is_err());
-    assert!(verify(t1, t1, "records_proof").1.is_err());
+    let mid = (times[2], times[3]);
+    assert!(verify(mid.0, mid.1, "").1.is_ok());
+    assert!(verify(mid.0, mid.1, "boundary/").1.is_err());
+    assert!(verify(mid.0, mid.1, "records_proof").1.is_err());
     // Window before the pin: needs the record after it to end early.
-    let (has_boundary, ok) = verify(t0, t0, "");
+    let (has_boundary, ok) = verify(times[0], times[1], "");
     assert!(has_boundary && ok.is_ok());
-    assert!(verify(t0, t0, "boundary/").1.is_err());
+    assert!(verify(times[0], times[1], "boundary/").1.is_err());
     // Window after the pin: only the record before it.
-    assert!(verify(t2, t2, "").1.is_ok());
-    assert!(verify(t2, t2, "boundary/").1.is_err());
+    assert!(verify(times[4], times[4], "").1.is_ok());
+    assert!(verify(times[4], times[4], "boundary/").1.is_err());
 }
 
 /// Re-emit a bundle with `retrievals.jsonl` replaced and `meta.json`'s count

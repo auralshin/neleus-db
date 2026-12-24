@@ -148,8 +148,28 @@ fn mark_reachable(db: &Database) -> Result<HashSet<Hash>> {
     }
 
     // Staged state roots that no commit captured yet.
-    for state_root in collect_refs(&db.root.join("refs").join("states"))? {
-        mark_state(db, state_root, &mut reach)?;
+    let mut indexed = collect_refs(&db.root.join("refs").join("states"))?;
+    for state_root in &indexed {
+        mark_state(db, *state_root, &mut reach)?;
+    }
+    // A manifest a head's state indexes is live with no commit listing it: a
+    // commit that died between its two ref writes leaves one behind, numbered
+    // in the run lists.
+    for tip in collect_refs(&db.root.join("refs").join("heads"))? {
+        indexed.push(db.commit_store.get_commit(tip)?.state_root);
+    }
+    indexed.sort();
+    indexed.dedup();
+    let prefix = crate::db::MANIFEST_INDEX_PREFIX.as_bytes();
+    for state_root in indexed {
+        for (key, _) in db.state_store.scan_prefix(state_root, prefix)? {
+            if let Some(Ok(manifest)) = std::str::from_utf8(&key[prefix.len()..])
+                .ok()
+                .map(str::parse::<Hash>)
+            {
+                mark_manifest(db, manifest, &mut reach)?;
+            }
+        }
     }
 
     Ok(reach)

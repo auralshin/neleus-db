@@ -31,6 +31,17 @@ impl Http {
         content_type: Option<&str>,
         body: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
+        self.send(method, path, content_type, body, None)
+    }
+
+    pub(crate) fn send(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: Option<&[u8]>,
+        head: Option<&str>,
+    ) -> Result<Vec<u8>, Error> {
         let rest = self.base.strip_prefix("http://").ok_or_else(|| {
             Error::Url("only http:// URLs are supported (use a TLS proxy)".into())
         })?;
@@ -52,6 +63,9 @@ impl Http {
         }
         if let Some(ct) = content_type {
             req.push_str(&format!("content-type: {ct}\r\n"));
+        }
+        if let Some(head) = head {
+            req.push_str(&format!("x-neleus-head: {head}\r\n"));
         }
         req.push_str(&format!(
             "content-length: {}\r\n\r\n",

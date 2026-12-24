@@ -42,8 +42,8 @@ the background, prints nothing and always exits 0, so it cannot block or steer
 the agent. Token counts are not in hook events and are not recorded.
 
 Each run also keeps the event it came from, which names the working directory
-and the transcript path. It is erased with the run's subject; `show`, exports
-and reports leave it out.
+and the transcript path. `show`, exports and reports leave it out. Hook runs
+name no subject, so erasing a subject does not reach them.
 
 ### OpenTelemetry
 
@@ -61,8 +61,9 @@ over. One request is one commit, and a span sent twice is stored once. The
 OTLP trace id becomes the `trace_id`. Each run keeps the span it came from.
 
 Protobuf and compressed bodies get a 415: set the protocol to `http/json` and
-compression to none. Message content appears only if the instrumentation is
-set to capture it.
+compression to none. A request may carry up to 1024 AI spans. Message content
+appears only if the instrumentation is set to capture it. Spans name no
+subject, so erasing a subject does not reach them.
 
 ## Asking questions
 
@@ -152,7 +153,16 @@ from is shown only by the commit's signature; an unsigned report shows that
 the file agrees with itself. Check a signed one with `--public-key`.
 
 `--no-content` leaves out all prompts, tool data and outputs; `--withhold
-<hash>` leaves out one piece. The verifier counts what was left out.
+<hash>` leaves out one piece. The verifier counts what was left out, and
+`--require-signature` fails a report whose commit is unsigned. The page shows
+every piece the file carries: system prompt, prompt, inputs, tool data and
+outputs.
+
+The proofs are paths through the head's state, and each step of a path holds
+its neighbours. So a report also carries a little of what sits beside the
+trace: other traces' ids, run hashes and times, and on a small head other
+state keys with their short values. `--no-content` does not remove these, and
+the commit itself names its author, message and manifests.
 
 ## Lessons
 
@@ -177,16 +187,22 @@ of a copy to drop.
 Run queries follow the same rule as search: a tenant key reads only heads
 under its prefix. Content that a run names by hash (`inputs`, `outputs`) is
 shown only if it was stored under the same prefix as the run's head; content
-sent inline always is.
+sent inline always is. The SDKs store a run's inputs and outputs for its head.
+Calling `POST /v1/blobs` yourself with a key that has no tenant, name the head
+in `x-neleus-head`.
 
-Erasing a subject shreds the prompts, outputs, tool inputs and outputs, and
-source spans of its runs. The runs stay in the history with their content
-gone, and `text` filters no longer match them.
+Erasing a subject shreds the prompts, outputs, tool inputs and outputs of its
+runs. The runs stay in the history with their content gone, and `text` filters
+no longer match them. Only runs written with a `subject` are reached; runs
+from the Claude Code hook and from OTLP have none.
 
 ## Limits
 
-- 1024 tool calls per run; names and error classes up to 256 bytes.
+- 1024 tool calls per run, and 1024 hashes in each of `inputs`, `outputs`,
+  `retrievals` and `retrieved_chunks`; names and error classes up to 256 bytes.
 - `list` returns up to 1000 runs per call; page with `after`.
-- `show` returns the first 64 KiB of each piece of content.
+- `show` returns the first 64 KiB of each piece of content. A fixture
+  returns up to 64 MiB in all, and a report page shows up to 256 MiB.
 - The order of a trace is the order its records were committed. OTLP spans
-  arrive as they end, so a parent span follows its children.
+  arrive as they end, so a parent span follows its children, and hook events
+  that overlap commit in the order they finish.

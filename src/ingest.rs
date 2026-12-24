@@ -8,6 +8,9 @@ use crate::db::Database;
 use crate::manifest::RunManifest;
 use crate::runs;
 
+// A batch is stored under the server's write lock.
+const MAX_SPANS: usize = 1024;
+
 fn finish(
     db: &Database,
     head: &str,
@@ -27,11 +30,13 @@ fn finish(
 }
 
 /// One Claude Code hook event as a run; `None` for events that add nothing.
+/// `gate` runs before anything is stored.
 pub fn from_hook(
     db: &Database,
     head: &str,
     event: &Value,
     now: u64,
+    gate: impl FnOnce() -> Result<()>,
 ) -> Result<Option<RunManifest>> {
     let tool = |extra: Value| {
         let mut call = json!({
@@ -68,6 +73,7 @@ pub fn from_hook(
     if event["model"].is_string() {
         v["model"] = event["model"].clone();
     }
+    gate()?;
     finish(db, head, &v, "hook:claude-code", event, now).map(Some)
 }
 
@@ -282,14 +288,16 @@ pub struct Spans {
 }
 
 /// The AI spans of an OTLP/JSON `ExportTraceServiceRequest` as runs. Spans
-/// in no known dialect are passed over.
-pub fn from_otlp(db: &Database, head: &str, body: &Value, now: u64) -> Spans {
-    let mut out = Spans {
-        runs: Vec::new(),
-        rejected: 0,
-        error: None,
-        has_provenance: true,
-    };
+/// in no known dialect are passed over. `gate` is told whether every span
+/// names its kind or provider, and runs before anything is stored.
+pub fn from_otlp(
+    db: &Database,
+    head: &str,
+    body: &Value,
+    now: u64,
+    gate: impl FnOnce(bool) -> Result<()>,
+) -> Result<Spans> {
+    let mut parsed = Vec::new();
     for resource in body["resourceSpans"].as_array().into_iter().flatten() {
         let service = attributes(&resource["resource"]["attributes"])
             .remove("service.name")
@@ -301,22 +309,33 @@ pub fn from_otlp(db: &Database, head: &str, body: &Value, now: u64) -> Spans {
             .flatten()
             .flat_map(|scope| scope["spans"].as_array().into_iter().flatten());
         for span in spans {
-            let Some((v, origin)) = span_json(span, &service) else {
-                continue;
-            };
-            match finish(db, head, &v, origin, span, now) {
-                Ok(run) => {
-                    out.has_provenance &= run.kind.is_some() || run.provider.is_some();
-                    out.runs.push(run);
-                }
-                Err(e) => {
-                    out.rejected += 1;
-                    out.error.get_or_insert(e.to_string());
-                }
+            if let Some((v, origin)) = span_json(span, &service) {
+                parsed.push((v, origin, span));
             }
         }
     }
-    out
+    if parsed.len() > MAX_SPANS {
+        anyhow::bail!("bad request: more than {MAX_SPANS} AI spans in one request");
+    }
+    let mut out = Spans {
+        runs: Vec::new(),
+        rejected: 0,
+        error: None,
+        has_provenance: parsed
+            .iter()
+            .all(|(v, ..)| v["kind"].is_string() || v["provider"].is_string()),
+    };
+    gate(out.has_provenance)?;
+    for (v, origin, span) in parsed {
+        match finish(db, head, &v, origin, span, now) {
+            Ok(run) => out.runs.push(run),
+            Err(e) => {
+                out.rejected += 1;
+                out.error.get_or_insert(e.to_string());
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -329,6 +348,52 @@ mod tests {
         let root = tmp.path().join("db");
         Database::init(&root).unwrap();
         Engine::open(&root).unwrap()
+    }
+
+    fn files(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| if p.is_dir() { files(&p) } else { 1 })
+            .sum()
+    }
+
+    #[test]
+    fn a_refused_write_stores_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let before = files(&tmp.path().join("db"));
+        let event =
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": "secret"});
+        let no = || Err(anyhow::anyhow!("policy violation"));
+        assert!(from_hook(e.db(), "main", &event, 1, no).is_err());
+        let body = json!({"resourceSpans": [{"scopeSpans": [{"spans": [{"traceId": "ab", "attributes": [
+            {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+            {"key": "gen_ai.request.model", "value": {"stringValue": "m"}}]}]}]}]});
+        assert!(from_otlp(e.db(), "main", &body, 1, |_| no()).is_err());
+        assert_eq!(files(&tmp.path().join("db")), before);
+        assert_eq!(
+            from_otlp(e.db(), "main", &body, 1, |_| Ok(()))
+                .unwrap()
+                .runs
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_request_carries_a_bounded_number_of_spans() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let span = json!({"traceId": "ab", "attributes": [
+            {"key": "gen_ai.request.model", "value": {"stringValue": "m"}},
+            {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}}]});
+        let body =
+            json!({"resourceSpans": [{"scopeSpans": [{"spans": vec![span; MAX_SPANS + 1]}]}]});
+        let err = from_otlp(e.db(), "main", &body, 1, |_| Ok(()))
+            .err()
+            .unwrap();
+        assert!(err.to_string().starts_with("bad request"), "{err}");
     }
 
     #[test]
@@ -346,7 +411,7 @@ mod tests {
             json!({"hook_event_name": "Stop", "session_id": "s1", "last_assistant_message": "done"}),
         ];
         for event in &events {
-            if let Some(run) = from_hook(e.db(), "main", event, 10).unwrap() {
+            if let Some(run) = from_hook(e.db(), "main", event, 10, || Ok(())).unwrap() {
                 runs::record(&e, "main", "hook", "hook", &[run], true).unwrap();
             }
         }
@@ -420,14 +485,14 @@ mod tests {
                     kv("http.request.method", json!({"stringValue": "GET"}))]},
             ]}],
         }]});
-        let spans = from_otlp(e.db(), "main", &body, 1);
+        let spans = from_otlp(e.db(), "main", &body, 1, |_| Ok(())).unwrap();
         assert_eq!(
             (spans.runs.len(), spans.rejected, spans.has_provenance),
             (3, 0, true)
         );
         let (_, first) = runs::record(&e, "main", "otlp", "otlp", &spans.runs, true).unwrap();
         // A re-sent batch adds nothing.
-        let again = from_otlp(e.db(), "main", &body, 99);
+        let again = from_otlp(e.db(), "main", &body, 99, |_| Ok(())).unwrap();
         let (_, second) = runs::record(&e, "main", "otlp", "otlp", &again.runs, true).unwrap();
         assert!(first.is_some() && second.is_none());
 

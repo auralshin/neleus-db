@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::{from_cbor, to_cbor};
@@ -22,7 +22,6 @@ use crate::manifest::{ChunkManifest, DocManifest, RunManifest};
 use crate::signing::{MlDsaSigner, MlDsaVerifier};
 
 pub const ERASURE_SCHEMA_VERSION: u32 = 1;
-const MAX_WALK: usize = 1_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErasureRecord {
@@ -238,19 +237,18 @@ struct Scan {
 fn scan_subject_blobs(db: &Database, subject: &str) -> Result<Scan> {
     let mut scan = Scan::default();
     let mut seen = HashSet::new();
+    let mut classified = HashSet::new();
     for (_, tip) in db.refs.list_heads()? {
         let mut cursor = Some(tip);
-        let mut steps = 0usize;
         while let Some(c) = cursor {
             if !seen.insert(c) {
                 break;
             }
-            steps += 1;
-            if steps > MAX_WALK {
-                bail!("erasure walk exceeded {MAX_WALK} commits");
-            }
             let commit = db.commit_store.get_commit(c)?;
             for &m in &commit.manifests {
+                if !classified.insert(m) {
+                    continue;
+                }
                 let Ok(bytes) = db.manifest_store.raw_manifest_bytes(m) else {
                     continue;
                 };
@@ -259,16 +257,33 @@ fn scan_subject_blobs(db: &Database, subject: &str) -> Result<Scan> {
             cursor = commit.parents.first().copied();
         }
     }
+    // A commit that died between its two ref writes leaves its manifests in
+    // the staged state with no commit listing them.
+    let prefix = crate::db::MANIFEST_INDEX_PREFIX.as_bytes();
+    for (head, tip) in db.refs.list_heads()? {
+        let staged = match db.refs.state_get(&head)? {
+            Some(root) => root,
+            None => db.commit_store.get_commit(tip)?.state_root,
+        };
+        for (key, _) in db.state_store.scan_prefix(staged, prefix)? {
+            let Some(Ok(m)) = std::str::from_utf8(&key[prefix.len()..])
+                .ok()
+                .map(str::parse::<Hash>)
+            else {
+                continue;
+            };
+            if classified.insert(m)
+                && let Ok(bytes) = db.manifest_store.raw_manifest_bytes(m)
+            {
+                classify_manifest(&bytes, subject, &mut scan);
+            }
+        }
+    }
     // A retrieval that returned the subject's chunks is about the subject, so
     // its query text and embedding are the subject's too.
     for (head, _) in db.refs.list_heads()? {
         let mut cursor = db.refs.record_get(&head)?;
-        let mut steps = 0usize;
         while let Some(m) = cursor {
-            steps += 1;
-            if steps > MAX_WALK {
-                bail!("erasure walk exceeded {MAX_WALK} records");
-            }
             let qm = db.manifest_store.get_query_manifest(m)?;
             let mine = qm
                 .hits

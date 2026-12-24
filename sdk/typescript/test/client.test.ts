@@ -14,7 +14,7 @@ import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
-import { Client, openAIEmbedder } from "../dist/index.js";
+import { Client, openAIEmbedder, withRun } from "../dist/index.js";
 
 const BIN = process.env.NELEUS_BIN ?? join(import.meta.dirname, "../../../target/release/neleus-db");
 process.env.NELEUS_VERIFY ??= join(BIN, "../neleus-verify");
@@ -182,6 +182,30 @@ maybe("run history lists failures and labels them", async () => {
   const trace = await c.runShow("hist", { trace: "t1" });
   assert.deepEqual(trace.runs[0].labels, ["wrong_answer"]);
   assert.equal(trace.runs[0].tool_calls[0].input.text, '{"q":"x"}');
+});
+
+maybe("a run on a prefixed head reads back the content it stored", async () => {
+  const c = new Client(url, { token });
+  const run = c.run({ head: "acme/agent", provider: "anthropic", model: "m" });
+  await run.input("the question");
+  await run.output("the answer");
+  const { manifest } = await run.commit();
+  const shown = await c.runShow("acme/agent", { run: manifest });
+  assert.equal(shown.inputs[0].text, "the question");
+  assert.equal(shown.outputs[0].text, "the answer");
+});
+
+maybe("a throw inside withRun is saved under its class, or the one already set", async () => {
+  const c = new Client(url, { token });
+  class RateLimit extends Error {}
+  const opts = { head: "thrown", provider: "anthropic", model: "m" };
+  await assert.rejects(() => withRun(c, opts, async () => { throw new RateLimit(); }), RateLimit);
+  await assert.rejects(
+    () => withRun(c, opts, async (run) => { run.prompt("second").error("quota"); throw new RateLimit(); }),
+    RateLimit,
+  );
+  const byError = await c.runStats("thrown", "error");
+  assert.deepEqual(byError.groups.map((g: { key: string }) => g.key).sort(), ["RateLimit", "quota"]);
 });
 
 maybe("session round-trip", async () => {

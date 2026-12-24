@@ -22,10 +22,12 @@ use crate::manifest::{
 pub const RUNS: &str = "run";
 const DATASETS: &str = "dataset";
 const MAX_TOOL_CALLS: usize = 1024;
+const MAX_HASHES: usize = 1024;
 const MAX_NAME: usize = 256;
 const MAX_LIST: u64 = 1000;
 /// Bytes of one blob returned by `show`.
 const TEXT_CAP: usize = 64 * 1024;
+const FIXTURE_CAP: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 const INFO_CACHE_CAP: usize = 200_000;
 const MAX_CORPUS_WALK: usize = 10_000;
 const MAX_LESSON_RUNS: usize = 16;
@@ -162,6 +164,9 @@ fn opt_hash(v: &Value, key: &str) -> Result<Option<Hash>> {
 fn hashes(v: &Value, key: &str) -> Result<Vec<Hash>> {
     match v.get(key) {
         None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(items)) if items.len() > MAX_HASHES => {
+            bail!("bad request: more than {MAX_HASHES} entries in {key}")
+        }
         Some(Value::Array(items)) => items
             .iter()
             .map(|i| {
@@ -241,6 +246,14 @@ pub fn build(db: &Database, head: &str, v: &Value, now: u64) -> Result<RunManife
             cost_micros: opt_u64(u, "cost_micros")?,
         }),
     };
+    // It names a state key and is printed by the report verifier.
+    let trace_id = opt_str(v, "trace_id")?.filter(|t| !t.is_empty());
+    if trace_id
+        .as_deref()
+        .is_some_and(|t| t.chars().any(char::is_control))
+    {
+        bail!("bad request: trace_id holds a control character");
+    }
     let retrievals = hashes(v, "retrievals")?;
     crate::audit::check_retrievals(db, head, &retrievals)
         .map_err(|e| anyhow!("bad request: {e}"))?;
@@ -251,7 +264,13 @@ pub fn build(db: &Database, head: &str, v: &Value, now: u64) -> Result<RunManife
     Ok(RunManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         model,
-        prompt: blobs.put(v.get("prompt").map(text_of).unwrap_or_default().as_bytes())?,
+        prompt: blobs.put(
+            v.get("prompt")
+                .filter(|p| !p.is_null())
+                .map(text_of)
+                .unwrap_or_default()
+                .as_bytes(),
+        )?,
         tool_calls,
         inputs,
         outputs,
@@ -264,7 +283,7 @@ pub fn build(db: &Database, head: &str, v: &Value, now: u64) -> Result<RunManife
         retrievals,
         sdk_version: opt_str(v, "sdk_version")?,
         agent_id: opt_str(v, "agent_id")?,
-        trace_id: opt_str(v, "trace_id")?,
+        trace_id,
         parent_span: opt_hash(v, "parent_span")?,
         delegated_from: opt_str(v, "delegated_from")?,
         subject: opt_str(v, "subject")?,
@@ -416,15 +435,18 @@ impl View {
 
     fn labels(&self, db: &Database, run: Hash) -> Result<Vec<String>> {
         let list = label_list(run);
-        (0..self.len(db, &list)?)
-            .map(|i| {
-                let (hash, _) = self.at(db, &list, i)?;
-                Ok(db
-                    .manifest_store
-                    .get_manifest::<OutcomeManifest>(hash)?
-                    .label)
-            })
-            .collect()
+        let mut labels = Vec::new();
+        for i in 0..self.len(db, &list)? {
+            let (hash, _) = self.at(db, &list, i)?;
+            let label = db
+                .manifest_store
+                .get_manifest::<OutcomeManifest>(hash)?
+                .label;
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        Ok(labels)
     }
 
     fn covered(&self, lo: u64, hi: u64, total: u64) -> Value {
@@ -550,9 +572,39 @@ impl Row {
             .run
             .usage
             .as_ref()
-            .map_or(0, |u| u.input_tokens + u.output_tokens)
+            .map_or(0, |u| u.input_tokens.saturating_add(u.output_tokens))
     }
 }
+
+/// Every key a run query reads. A caller that builds queries from typed
+/// input can refuse the rest, so a typo is not a wider query.
+pub const QUERY_KEYS: &[&str] = &[
+    "from",
+    "to",
+    "trace",
+    "agent",
+    "model",
+    "provider",
+    "subject",
+    "kind",
+    "origin",
+    "delegated_from",
+    "tool",
+    "error",
+    "status",
+    "flag",
+    "label",
+    "chunk",
+    "prompt",
+    "system_prompt",
+    "text",
+    "limit",
+    "after",
+    "order",
+    "commit",
+    "bucket",
+    "expect_every",
+];
 
 #[derive(Default)]
 struct Filter {
@@ -658,14 +710,17 @@ impl Filter {
         }
         if !self.text.is_empty() {
             // Erased content matches nothing.
-            let mut text = String::new();
+            let mut missing: Vec<&String> = self.text.iter().collect();
             for h in content_blobs(run) {
+                if missing.is_empty() {
+                    break;
+                }
                 if let Some(bytes) = own(&view.blobs, h) {
-                    text.push_str(&String::from_utf8_lossy(&bytes).to_lowercase());
-                    text.push('\n');
+                    let text = String::from_utf8_lossy(&bytes).to_lowercase();
+                    missing.retain(|t| !text.contains(t.as_str()));
                 }
             }
-            return Ok(self.text.iter().all(|t| text.contains(t)));
+            return Ok(missing.is_empty());
         }
         Ok(true)
     }
@@ -794,7 +849,7 @@ fn row_json(db: &Database, view: &View, row: &Row) -> Result<Value> {
     }))
 }
 
-/// `{from?, to?, trace?, <filters>, limit?, before?, order?}` -> matching runs,
+/// `{from?, to?, trace?, <filters>, limit?, after?, order?}` -> matching runs,
 /// newest first unless `order` is `"asc"`.
 pub fn list(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
     let db = engine.db();
@@ -917,12 +972,15 @@ impl Tally {
         self.tool_calls += run.tool_calls.len() as u64;
         self.tool_errors += run.tool_calls.iter().filter(|c| c.error.is_some()).count() as u64;
         if let Some(u) = &run.usage {
-            self.input_tokens += u.input_tokens;
-            self.output_tokens += u.output_tokens;
-            self.cached_tokens += u.cached_tokens.unwrap_or(0);
-            self.cost_micros += u.cost_micros.unwrap_or(0);
+            let add = |sum: &mut u64, n: u64| *sum = sum.saturating_add(n);
+            add(&mut self.input_tokens, u.input_tokens);
+            add(&mut self.output_tokens, u.output_tokens);
+            add(&mut self.cached_tokens, u.cached_tokens.unwrap_or(0));
+            add(&mut self.cost_micros, u.cost_micros.unwrap_or(0));
         }
-        self.duration_ms += run.duration_ms.unwrap_or(0);
+        self.duration_ms = self
+            .duration_ms
+            .saturating_add(run.duration_ms.unwrap_or(0));
     }
 
     fn json(&self, key: &str) -> Value {
@@ -998,7 +1056,8 @@ pub fn stats(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
                 for c in mine {
                     tally.tool_calls += 1;
                     tally.tool_errors += u64::from(c.error.is_some());
-                    tally.duration_ms += c.duration_ms.unwrap_or(0);
+                    tally.duration_ms =
+                        tally.duration_ms.saturating_add(c.duration_ms.unwrap_or(0));
                 }
                 tally.errors += u64::from(
                     run.tool_calls
@@ -1167,8 +1226,13 @@ pub fn show(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
     }))
 }
 
-/// Sources of documents committed after `old` up to `new`.
-fn corpus_changes(db: &Database, old: Hash, new: Hash) -> Result<Option<Vec<String>>> {
+/// Sources of the head's own documents committed after `old` up to `new`.
+fn corpus_changes(
+    db: &Database,
+    blobs: &BlobStore,
+    old: Hash,
+    new: Hash,
+) -> Result<Option<Vec<String>>> {
     let (old, new) = if crate::sync::is_ancestor(db, old, new)? {
         (old, new)
     } else if crate::sync::is_ancestor(db, new, old)? {
@@ -1188,6 +1252,9 @@ fn corpus_changes(db: &Database, old: Hash, new: Hash) -> Result<Option<Vec<Stri
         for m in &commit.manifests {
             if let Ok(bytes) = db.manifest_store.raw_manifest_bytes(*m)
                 && let Some(doc) = exact::<DocManifest>(&bytes)
+                && blobs
+                    .get_payload(doc.original)
+                    .is_ok_and(|p| blobs.owns(&p))
             {
                 sources.push(doc.source);
             }
@@ -1280,7 +1347,7 @@ pub fn diff(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
         (Some(x), Some(y)) if x != y => json!({
             "a_commit": x.to_string(),
             "b_commit": y.to_string(),
-            "documents_added": corpus_changes(db, x, y)?,
+            "documents_added": corpus_changes(db, &view.blobs, x, y)?,
         }),
         _ => Value::Null,
     };
@@ -1333,11 +1400,13 @@ pub fn dataset_create(engine: &Engine, head: &str, author: &str, v: &Value) -> R
 pub fn datasets(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
     let db = engine.db();
     let view = View::open(db, head, v)?;
+    // A dataset of runs this head cannot read is another tenant's.
+    let readable = |d: &DatasetManifest| d.runs.iter().all(|r| lone(engine, &view, *r).is_ok());
     if let Some(hash) = opt_hash(v, "dataset")? {
         view.require(db, hash)?;
         let d: DatasetManifest = db.manifest_store.get_manifest(hash)?;
-        for run in &d.runs {
-            view.require(db, *run)?;
+        if !readable(&d) {
+            bail!("not found: {hash} is not on this head");
         }
         return Ok(json!({
             "dataset": hash.to_string(),
@@ -1352,6 +1421,9 @@ pub fn datasets(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
     for seq in 0..view.len(db, DATASETS)? {
         let (hash, at) = view.at(db, DATASETS, seq)?;
         let d: DatasetManifest = db.manifest_store.get_manifest(hash)?;
+        if !readable(&d) {
+            continue;
+        }
         out.push(json!({
             "dataset": hash.to_string(),
             "name": d.dataset,
@@ -1370,10 +1442,21 @@ pub fn fixture(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
     let hash = opt_hash(v, "run")?.ok_or_else(|| anyhow!("bad request: missing 'run'"))?;
     let row = lone(engine, &view, hash)?;
     let run = &row.info.run;
+    // A hash named many times is returned each time.
+    let sent = std::cell::Cell::new(0usize);
     let text = |h: Hash| -> Value {
-        own(&view.blobs, h).map_or(Value::Null, |b| json!(String::from_utf8_lossy(&b)))
+        match own(&view.blobs, h) {
+            Some(b) => {
+                sent.set(sent.get().saturating_add(b.len()));
+                match sent.get() > FIXTURE_CAP {
+                    true => Value::Null,
+                    false => json!(String::from_utf8_lossy(&b)),
+                }
+            }
+            None => Value::Null,
+        }
     };
-    Ok(json!({
+    let out = json!({
         "run": hash.to_string(),
         "model": run.model,
         "input": {
@@ -1391,7 +1474,14 @@ pub fn fixture(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
         "recorded_output": run.outputs.iter().map(|h| text(*h)).collect::<Vec<_>>(),
         "flags": row.flags(),
         "labels": view.labels(db, hash)?,
-    }))
+    });
+    if sent.get() > FIXTURE_CAP {
+        bail!(
+            "bad request: the run's content is larger than {} MiB",
+            FIXTURE_CAP >> 20
+        );
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1642,6 +1732,162 @@ mod tests {
         );
         assert!(show(&e, "rival/a", &json!({"run": acme_run.to_string()})).is_err());
         assert!(show(&e, "acme/a", &json!({"run": acme_run.to_string()})).is_ok());
+
+        // Nor does committing acme's dataset show its name or its runs.
+        let made = dataset_create(&e, "acme/a", "t", &json!({"name": "acme set"})).unwrap();
+        let set: Hash = made["dataset"].as_str().unwrap().parse().unwrap();
+        e.commit("rival/a", "t", "steal", vec![set]).unwrap();
+        let listed = datasets(&e, "rival/a", &json!({})).unwrap();
+        assert_eq!(listed["datasets"], json!([]));
+        let err = datasets(&e, "rival/a", &json!({"dataset": set.to_string()})).unwrap_err();
+        assert!(!err.to_string().contains(&acme_run.to_string()), "{err}");
+        assert_eq!(
+            datasets(&e, "acme/a", &json!({})).unwrap()["datasets"][0]["name"],
+            "acme set"
+        );
+    }
+
+    #[test]
+    fn a_run_numbered_by_an_unfinished_commit_is_kept_and_erasable() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let db = e.db();
+        write(&e, json!({"model": "m", "prompt": "first"}));
+        // A commit that wrote the state ref and died before the head ref.
+        let v = json!({"model": "m", "prompt": "orphan", "subject": "alice"});
+        let orphan = db
+            .manifest_store
+            .put_manifest(&build(db, "main", &v, 1).unwrap())
+            .unwrap();
+        let staged = db.refs.state_get("main").unwrap();
+        let (at, len) = Database::log_proof_keys(RUNS, 1);
+        let index = crate::db::manifest_index_key(orphan);
+        let pairs: [(&[u8], &[u8]); 3] = [
+            (&index, &[]),
+            (&at, &entry(orphan, 100)),
+            (&len, &2u64.to_be_bytes()),
+        ];
+        let root = db
+            .state_store
+            .for_head("main")
+            .set_many(staged.unwrap(), &pairs)
+            .unwrap();
+        assert!(db.refs.state_compare_and_set("main", staged, root).unwrap());
+        write(&e, json!({"model": "m", "prompt": "third"}));
+
+        crate::gc::gc(db, true, std::time::Duration::ZERO).unwrap();
+        let fresh = Engine::open(tmp.path().join("db")).unwrap();
+        assert_eq!(list(&fresh, "main", &json!({})).unwrap()["matched"], 3);
+
+        let opts = crate::erasure::EraseOptions {
+            reason: "request",
+            requested_by: None,
+            signer: None,
+        };
+        crate::erasure::erase_subject(&fresh, "alice", opts).unwrap();
+        let shown = show(&fresh, "main", &json!({"run": orphan.to_string()})).unwrap();
+        assert!(shown["prompt"]["text"].is_null(), "{shown}");
+    }
+
+    #[test]
+    fn a_trace_id_is_printable_or_absent() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let v = json!({"model": "m", "prompt": "p", "trace_id": "a\u{1b}[2Kb"});
+        assert!(build(e.db(), "main", &v, 1).is_err());
+        let v = json!({"model": "m", "prompt": "p", "trace_id": ""});
+        assert_eq!(build(e.db(), "main", &v, 1).unwrap().trace_id, None);
+    }
+
+    #[test]
+    fn a_null_prompt_is_an_empty_prompt() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let run = write(&e, json!({"model": "m", "prompt": null}));
+        let shown = show(&e, "main", &json!({"run": run.to_string()})).unwrap();
+        assert_eq!(shown["prompt"]["text"], "");
+    }
+
+    #[test]
+    fn a_label_given_twice_counts_its_run_once() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let run = write(&e, json!({"model": "m", "prompt": "p"}));
+        for by in ["ann", "bo"] {
+            let v = json!({"run": run.to_string(), "label": "wrong", "note": by});
+            label(&e, "main", Some(by), &v).unwrap();
+        }
+        let s = stats(&e, "main", &json!({"group_by": "label"})).unwrap();
+        assert_eq!(s["groups"][0]["runs"], 1, "{s}");
+        let listed = list(&e, "main", &json!({})).unwrap();
+        assert_eq!(listed["runs"][0]["labels"], json!(["wrong"]));
+    }
+
+    #[test]
+    fn huge_counts_do_not_break_stats() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        for _ in 0..2 {
+            write(
+                &e,
+                json!({"model": "m", "prompt": "p", "duration_ms": u64::MAX,
+                    "tool_calls": [{"tool": "t", "duration_ms": u64::MAX}],
+                    "usage": {"input_tokens": u64::MAX, "output_tokens": u64::MAX,
+                        "cached_tokens": u64::MAX, "cost_micros": u64::MAX}}),
+            );
+            write(
+                &e,
+                json!({"model": "m", "prompt": "q", "duration_ms": u64::MAX,
+                "tool_calls": [{"tool": "t", "duration_ms": u64::MAX}],
+                "usage": {"input_tokens": u64::MAX, "output_tokens": u64::MAX,
+                    "cached_tokens": u64::MAX, "cost_micros": u64::MAX}}),
+            );
+        }
+        let s = stats(&e, "main", &json!({"group_by": "tool"})).unwrap();
+        assert_eq!(s["totals"]["input_tokens"], u64::MAX);
+        assert_eq!(s["groups"][0]["duration_ms"], u64::MAX);
+    }
+
+    #[test]
+    fn a_run_names_a_bounded_number_of_hashes() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let h = e.db().blob_store.for_head("main").put(b"x").unwrap();
+        let many = vec![h.to_string(); MAX_HASHES + 1];
+        let v = json!({"model": "m", "prompt": "p", "inputs": many});
+        assert!(build(e.db(), "main", &v, 1).is_err());
+    }
+
+    #[test]
+    fn an_erasure_reaches_runs_already_read() {
+        use crate::engine::{SearchFilter, SearchQuery};
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let alice = write(&e, json!({"model": "m", "prompt": "p", "subject": "alice"}));
+        let v = json!({"text": "refunds over 500 need a manager", "runs": [alice.to_string()]});
+        lesson(&e, "main", "t", None, &v).unwrap();
+        let query = SearchQuery::Hybrid {
+            text: Some("refunds manager"),
+            embedding: None,
+        };
+        let found = e
+            .search("main", None, query, 5, &SearchFilter::default(), None)
+            .unwrap();
+        let chunk = found.hits[0].chunk_hash.to_string();
+        write(
+            &e,
+            json!({"model": "m", "prompt": "uses it", "retrievals": [found.record.to_string()]}),
+        );
+        let matched = || list(&e, "main", &json!({"chunk": chunk})).unwrap()["matched"].clone();
+        assert_eq!(matched(), 1);
+        let opts = crate::erasure::EraseOptions {
+            reason: "request",
+            requested_by: None,
+            signer: None,
+        };
+        crate::erasure::erase_subject(&e, "alice", opts).unwrap();
+        e.sync_erasure().unwrap();
+        assert_eq!(matched(), 0);
     }
 
     #[test]

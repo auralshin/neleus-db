@@ -155,6 +155,14 @@ pub fn merge_tree(
                 .filter(|b| db.blob_store.exists(*b)),
         );
     }
+    // A merge that logged a peer's erasure and died before shredding left its
+    // blob list here; the events are no longer missing, so this is what
+    // carries the erasure out.
+    let pending = db.root.join("meta").join("erasure.pending");
+    if let Ok(bytes) = std::fs::read(&pending) {
+        let blobs: Vec<Hash> = serde_json::from_slice(&bytes)?;
+        erased.extend(blobs.into_iter().filter(|b| db.blob_store.exists(*b)));
+    }
     // Events before the checkpoints that pin them, and before any gate can
     // log one of its own. A peer's erasure is carried out here too, or this
     // side would keep what it erased.
@@ -165,8 +173,13 @@ pub fn merge_tree(
             db.root.join("meta").join("maintenance.lock"),
             std::time::Duration::from_secs(30),
         )?;
+        crate::atomic::write_atomic(&pending, &serde_json::to_vec(&erased)?)?;
         crate::engine::Engine::new(db.clone())
             .erase_blobs(&erased, true, || crate::events::extend(&db.root, &events))?;
+    }
+    match std::fs::remove_file(&pending) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
     }
 
     for (name, remote_hash) in remote_refs.list_heads()? {
@@ -343,18 +356,14 @@ pub(crate) fn is_ancestor(
     descendant: CommitHash,
 ) -> Result<bool> {
     let mut queue = vec![descendant];
+    // Hash links cannot loop, so the history's length bounds the walk.
     let mut seen = std::collections::HashSet::new();
-    let mut steps = 0usize;
     while let Some(hash) = queue.pop() {
         if hash == ancestor {
             return Ok(true);
         }
         if !seen.insert(hash) {
             continue;
-        }
-        steps += 1;
-        if steps > MAX_ANCESTRY_WALK {
-            bail!("ancestry walk exceeded {MAX_ANCESTRY_WALK} commits");
         }
         let commit = db.commit_store.get_commit(hash)?;
         queue.extend(commit.parents);
@@ -688,6 +697,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_refused_by_policy_can_be_pulled_again() {
+        let tmp = TempDir::new().unwrap();
+        let (a, b) = (test_db(&tmp, "a"), test_db(&tmp, "b"));
+        let c1 = a.create_commit_at_head("main", "t", "c1", vec![]).unwrap();
+        let policy = serde_json::json!({
+            "id": "enc", "rule": {"kind": "require-encryption-at-rest"}, "mode": "enforce"
+        });
+        crate::policy::upsert(&b.root, serde_json::from_value(policy).unwrap()).unwrap();
+        let gate = |head: &str| {
+            let ctx = crate::policy::WriteContext {
+                op: "pack",
+                head,
+                principal: Some("cli"),
+                has_provenance: false,
+            };
+            crate::policy::enforce_write(&b, &ctx)
+        };
+        assert!(merge_tree(&b, &a.root, &gate).is_err());
+
+        crate::events::append(&a.root, "policy.violation", serde_json::json!({})).unwrap();
+        crate::policy::remove(&b.root, "enc").unwrap();
+        merge_tree(&b, &a.root, &gate).unwrap();
+        assert_eq!(b.refs.head_get("main").unwrap(), Some(c1));
+    }
+
+    #[test]
     fn a_replica_follows_the_audit_trail_and_a_fork_is_refused() {
         use crate::engine::{Engine, SearchFilter, SearchQuery};
         use crate::manifest::{ChunkMetadata, ChunkingSpec};
@@ -781,6 +816,67 @@ mod tests {
             "{err}"
         );
         assert_eq!(b.refs.head_get("main").unwrap(), head);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_merge_still_carries_out_the_erasure() {
+        use crate::engine::Engine;
+        use crate::manifest::{ChunkMetadata, ChunkingSpec};
+        use std::os::unix::fs::PermissionsExt;
+        // Root writes through the read-only bit this test fails the shred with.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let (a, b) = (test_db(&tmp, "a"), test_db(&tmp, "b"));
+        let primary = Engine::new(a.clone());
+        let meta = ChunkMetadata {
+            subject: Some("alice".into()),
+            ..Default::default()
+        };
+        let chunking = ChunkingSpec {
+            method: "fixed".into(),
+            chunk_size: 64,
+            overlap: 0,
+        };
+        let (doc, _) = primary
+            .put_document(
+                "main",
+                "kb",
+                b"alice likes hiking",
+                chunking,
+                Some(meta),
+                "t",
+            )
+            .unwrap();
+        let chunk = a.manifest_store.get_doc_manifest(doc).unwrap().chunks[0];
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        let opts = crate::erasure::EraseOptions {
+            reason: "request",
+            requested_by: None,
+            signer: None,
+        };
+        crate::erasure::erase_subject(&primary, "alice", opts).unwrap();
+
+        fn find(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+            fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    find(&p, name)
+                } else {
+                    (p.file_name()?.to_str()? == name).then_some(p)
+                }
+            })
+        }
+        let file = find(&b.root.join("blobs"), &chunk.to_string()).unwrap();
+        let mode = |m| fs::set_permissions(&file, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o444);
+        assert!(merge_tree(&b, &a.root, &|_| Ok(())).is_err());
+        assert!(b.blob_store.exists(chunk));
+        mode(0o644);
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        assert!(!b.blob_store.exists(chunk));
     }
 
     #[test]

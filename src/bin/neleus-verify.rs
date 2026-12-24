@@ -90,7 +90,17 @@ fn main() -> ExitCode {
     }
 
     let outcome = if let Some(path) = &args.report {
-        report(path, args.public_key.as_deref())
+        if args.bundle.is_some()
+            || args.anchor.is_some()
+            || args.receipts.is_some()
+            || args.quorum.is_some()
+            || !args.clients.is_empty()
+            || !args.witnesses.is_empty()
+        {
+            eprintln!("--report takes only --public-key, --require-signature and --json\n{USAGE}");
+            return ExitCode::from(2);
+        }
+        report(path, args.public_key.as_deref(), args.require_signature)
     } else if let Some(path) = &args.chunk_proof {
         chunk_proof(path, args.public_key.as_deref(), args.anchor.as_deref())
     } else if let Some(path) = &args.receipt {
@@ -106,7 +116,7 @@ fn main() -> ExitCode {
             if args.json {
                 println!("{report}");
             } else {
-                println!("{text}");
+                println!("{}", plain(&text, true));
             }
             ExitCode::SUCCESS
         }
@@ -114,20 +124,45 @@ fn main() -> ExitCode {
             if args.json {
                 println!("{}", json!({"valid": false, "error": e.to_string()}));
             } else {
-                eprintln!("INVALID: {e}");
+                eprintln!("INVALID: {}", plain(&e.to_string(), false));
             }
             ExitCode::FAILURE
         }
     }
 }
 
-fn report(path: &PathBuf, public_key: Option<&str>) -> Result<(Value, String)> {
+/// Text for a terminal: a file under check must not move the cursor or
+/// start a line of its own.
+fn plain(s: &str, lines: bool) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' if lines => c,
+            c if c.is_control() => '?',
+            c => c,
+        })
+        .collect()
+}
+
+fn report(
+    path: &PathBuf,
+    public_key: Option<&str>,
+    require_signature: bool,
+) -> Result<(Value, String)> {
     let file = std::fs::read_to_string(path)?;
     let checked = neleus_db::report::verify(&neleus_db::report::parse(&file)?, public_key)?;
-    let signature = match (checked.signed, public_key) {
-        (true, Some(_)) => "signed by the given key",
-        (true, None) => "signed, by a key not checked: pass --public-key to tie it to a database",
-        (false, _) => "not signed: the file agrees with itself, but nothing ties it to a database",
+    if require_signature && !checked.signed {
+        return Err(anyhow::anyhow!("the commit is not signed"));
+    }
+    let (status, signature) = match (checked.signed, public_key) {
+        (true, Some(_)) => ("verified", "signed by the given key"),
+        (true, None) => (
+            "unchecked",
+            "signed, by a key not checked: pass --public-key to tie it to a database",
+        ),
+        (false, _) => (
+            "none",
+            "not signed: the file agrees with itself, but nothing ties it to a database",
+        ),
     };
     Ok((
         json!({
@@ -136,6 +171,7 @@ fn report(path: &PathBuf, public_key: Option<&str>) -> Result<(Value, String)> {
             "commit": checked.commit.to_string(),
             "records": checked.runs,
             "signed": checked.signed,
+            "signature": status,
             "content_included": checked.content_included,
             "content_withheld": checked.content_withheld,
         }),
@@ -143,7 +179,7 @@ fn report(path: &PathBuf, public_key: Option<&str>) -> Result<(Value, String)> {
             "VALID: all {} records of trace {} as of commit {}, unchanged.\n  \
              commit: {signature}\n  content: {} included, {} left out",
             checked.runs,
-            checked.trace,
+            plain(&checked.trace, false),
             checked.commit,
             checked.content_included,
             checked.content_withheld
@@ -351,4 +387,13 @@ fn bundle(args: &Args) -> Result<(Value, String)> {
         }),
         text,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn printed_text_carries_no_control_characters() {
+        assert_eq!(super::plain("a\x1b[2J\r\nb\t", false), "a?[2J??b?");
+        assert_eq!(super::plain("a\x1b\nb", true), "a?\nb");
+    }
 }

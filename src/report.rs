@@ -23,6 +23,8 @@ use crate::state::{StateOutcome, StateProof};
 const FORMAT: &str = "neleus-report/1";
 const OPEN: &str = "<script type=\"application/json\" id=\"record\">";
 const CLOSE: &str = "</script>";
+// A hash named many times is shown each time, so the page can outgrow the file.
+const PAGE_CAP: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
@@ -104,6 +106,7 @@ pub fn build(
             for blob in content(&from_cbor(&manifest)?) {
                 // Erased content, and content of another namespace, is absent.
                 if !withhold.contains(&blob)
+                    && !blobs.contains_key(&blob.to_string())
                     && let Ok(payload) = own.get_payload(blob)
                     && own.owns(&payload)
                 {
@@ -163,6 +166,10 @@ pub fn verify(report: &Report, public_key: Option<&str>) -> Result<Checked> {
         bail!("commit bytes do not hash to {commit_hash}");
     }
     let commit: Commit = from_cbor(&commit_bytes)?;
+    // The signature covers the decoded commit, the id covers the bytes.
+    if to_cbor(&commit)? != commit_bytes {
+        bail!("commit bytes are not in canonical form");
+    }
     let signed = commit.signature.is_some();
     match public_key {
         Some(key) => {
@@ -191,6 +198,7 @@ pub fn verify(report: &Report, public_key: Option<&str>) -> Result<Checked> {
     let runs = runs_of(report)?;
     let mut included = 0;
     let mut withheld = 0;
+    let mut named = std::collections::BTreeSet::new();
     for (seq, (entry, (run, manifest))) in report.entries.iter().zip(&runs).enumerate() {
         let value = [run.0.as_slice(), &entry.recorded_at.to_be_bytes()].concat();
         let key = Database::log_proof_keys(&list, seq as u64).0;
@@ -207,7 +215,11 @@ pub fn verify(report: &Report, public_key: Option<&str>) -> Result<Checked> {
                 Some(_) => bail!("content {blob} does not match its hash"),
                 None => withheld += 1,
             }
+            named.insert(blob.to_string());
         }
+    }
+    if report.blobs.keys().any(|k| !named.contains(k)) {
+        bail!("the file carries content no record names");
     }
     Ok(Checked {
         trace: report.trace.clone(),
@@ -227,11 +239,18 @@ fn esc(s: &str) -> String {
 
 /// The file: a timeline for a reader and the record for a verifier.
 pub fn html(report: &Report) -> Result<String> {
+    let shown = std::cell::Cell::new(0usize);
     let text = |h: Hash| -> String {
         match report.blobs.get(&h.to_string()).map(|p| B64.decode(p)) {
-            Some(Ok(payload)) if payload.len() >= crate::blob_store::SALT_LEN => esc(
-                &String::from_utf8_lossy(&payload[crate::blob_store::SALT_LEN..]),
-            ),
+            Some(Ok(payload)) if payload.len() >= crate::blob_store::SALT_LEN => {
+                shown.set(shown.get().saturating_add(payload.len()));
+                if shown.get() > PAGE_CAP {
+                    return String::new();
+                }
+                esc(&String::from_utf8_lossy(
+                    &payload[crate::blob_store::SALT_LEN..],
+                ))
+            }
             _ => format!("<i>not included ({h})</i>"),
         }
     };
@@ -255,8 +274,14 @@ pub fn html(report: &Report) -> Result<String> {
                 .map(|e| format!(" · <b>failed: {}</b>", esc(e)))
                 .unwrap_or_default(),
         ));
+        if let Some(h) = m.system_prompt {
+            body.push_str(&format!("<h3>System prompt</h3><pre>{}</pre>", text(h)));
+        }
         if m.kind.is_none() || m.kind.as_deref() == Some("prompt") {
             body.push_str(&format!("<h3>Prompt</h3><pre>{}</pre>", text(m.prompt)));
+        }
+        for h in &m.inputs {
+            body.push_str(&format!("<h3>Input</h3><pre>{}</pre>", text(*h)));
         }
         for c in &m.tool_calls {
             body.push_str(&format!(
@@ -280,6 +305,9 @@ pub fn html(report: &Report) -> Result<String> {
             body.push_str(&format!("<h3>Output</h3><pre class=out>{}</pre>", text(*h)));
         }
         body.push_str("</section>");
+    }
+    if shown.get() > PAGE_CAP {
+        bail!("the report's content is larger than {} MiB", PAGE_CAP >> 20);
     }
     let record = serde_json::to_string(report)?.replace("</", "<\\/");
     Ok(format!(
@@ -374,5 +402,51 @@ mod tests {
         assert_eq!(checked.content_included, 0);
         assert!(checked.content_withheld > 0);
         assert!(build(e.db(), "main", "nope", false, &[]).is_err());
+
+        // Bytes no record names, and a commit re-encoded under a new id.
+        let mut padded = report.clone();
+        padded.blobs.insert("junk".into(), "!!".into());
+        assert!(verify(&padded, None).is_err());
+        let mut renamed = report.clone();
+        let mut bytes = B64.decode(&renamed.commit_bytes).unwrap();
+        assert_eq!(bytes[0] & 0xe0, 0xa0, "a commit is a CBOR map");
+        bytes[0] += 1;
+        bytes.extend_from_slice(&[0x61, b'z', 0x00]);
+        renamed.commit = hash_typed(COMMIT_TAG, &bytes).to_string();
+        renamed.commit_bytes = B64.encode(bytes);
+        let err = verify(&renamed, None).err().unwrap().to_string();
+        assert!(err.contains("canonical"), "{err}");
+    }
+
+    #[test]
+    fn a_page_has_a_size_limit() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let e = Engine::open(&root).unwrap();
+        let big = e.db().blob_store.put(&vec![b'a'; 300 << 10]).unwrap();
+        let v = json!({"model": "m", "prompt": "p", "trace_id": "t", "inputs": vec![big.to_string(); 5]});
+        let run = crate::runs::build(e.db(), "main", &v, 1).unwrap();
+        let out = crate::runs::record(&e, "main", "t", "m", &[run], false).unwrap();
+        let err = html(&build(e.db(), "main", "t", false, &[]).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+        let err =
+            crate::runs::fixture(&e, "main", &json!({"run": out.0[0].to_string()})).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+    }
+
+    #[test]
+    fn the_page_shows_every_piece_the_file_carries() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let e = Engine::open(&root).unwrap();
+        let v = json!({"model": "m", "prompt": "p", "trace_id": "t",
+            "system_prompt": "be terse", "messages": [{"role": "user", "content": "earlier turn"}]});
+        let run = crate::runs::build(e.db(), "main", &v, 1).unwrap();
+        crate::runs::record(&e, "main", "t", "m", &[run], false).unwrap();
+        let file = html(&build(e.db(), "main", "t", false, &[]).unwrap()).unwrap();
+        let page = &file[..file.find(OPEN).unwrap()];
+        assert!(page.contains("be terse") && page.contains("earlier turn"));
     }
 }
