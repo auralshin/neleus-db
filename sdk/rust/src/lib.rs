@@ -8,7 +8,7 @@
 //! let doc = client.put_document("main", "kb.md", "policy text", Default::default())?;
 //! let res = client.search("main", SearchOpts { query: Some("policy".into()), ..Default::default() })?;
 //! let proof = client.prove(&res.commit, &res.hits[0].chunk, true, None)?;
-//! assert!(client.verify(&proof)?.valid);
+//! assert!(client.verify(&proof, &res.commit, &res.hits[0].chunk)?.valid);
 //! # Ok(()) }
 //! ```
 //!
@@ -238,7 +238,7 @@ impl Client {
     }
 
     // With a server key, the receipt must verify and name exactly what was served.
-    fn check_receipt(&self, res: SearchResult, signature: Option<&str>) -> Result<SearchResult, Error> {
+    fn check_receipt(&self, at: &str, res: SearchResult, signature: Option<&str>) -> Result<SearchResult, Error> {
         let Some(server) = &self.server_key else {
             return Ok(res);
         };
@@ -254,7 +254,8 @@ impl Client {
             .map(|a| a.iter().filter_map(|h| h["chunk"].as_str()).collect())
             .unwrap_or_default();
         let served: Vec<&str> = res.hits.iter().map(|h| h.chunk.as_str()).collect();
-        if v["record"] != res.audit_manifest.as_str()
+        if v["head"] != at
+            || v["record"] != res.audit_manifest.as_str()
             || v["commit"] != res.commit.as_str()
             || recorded != served
             || signature.is_some_and(|s| v["request_signature"] != s)
@@ -359,7 +360,7 @@ impl Client {
         });
         let Some(key) = &self.client_key else {
             let res = self.post("/v1/search", &body)?;
-            return self.check_receipt(res, None);
+            return self.check_receipt(at, res, None);
         };
         let mut nonce = [0u8; 16];
         ml_dsa::common::getrandom::fill(&mut nonce).map_err(|e| Error::Io(e.to_string()))?;
@@ -367,7 +368,7 @@ impl Client {
         let request = body.to_string();
         let signature = to_hex(key.sign(request.as_bytes()).encode().as_slice());
         let res = self.post("/v1/search", &json!({"request": request, "signature": signature}))?;
-        self.check_receipt(res, Some(&signature))
+        self.check_receipt(at, res, Some(&signature))
     }
 
     /// Tenant-scoped keys must name one of their heads and pass `include_content: false`.
@@ -380,9 +381,17 @@ impl Client {
         Ok(v["proof_cbor"].as_str().unwrap_or_default().to_string())
     }
 
-    /// Verify a chunk proof locally with `neleus-verify`.
-    pub fn verify(&self, proof_cbor: &str) -> Result<Verdict, Error> {
-        Ok(serde_json::from_value(self.run_verifier(&["--chunk-proof"], proof_cbor)?)?)
+    /// Verify with `neleus-verify` that the proof shows `chunk` at `commit`.
+    pub fn verify(&self, proof_cbor: &str, commit: &str, chunk: &str) -> Result<Verdict, Error> {
+        let v = self.run_verifier(&["--chunk-proof"], proof_cbor)?;
+        if v["valid"] == true && (v["commit"] != commit || v["chunk"] != chunk) {
+            return Ok(Verdict {
+                valid: false,
+                anchor: None,
+                error: Some("the proof is for another commit or chunk".into()),
+            });
+        }
+        Ok(serde_json::from_value(v)?)
     }
 
     // ---- sessions ----

@@ -120,6 +120,10 @@ pub struct Config {
     /// touched by session GC regardless of this setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_min_secs: Option<u64>,
+    /// Hex ML-DSA-65 public key. When set, only erasures signed by it are
+    /// accepted or count as the reason a blob is gone (`erasure set-key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erasure_key: Option<String>,
     /// Hex 32-byte database secret. Keys state-tree boundaries and blob salts
     /// (separate derived keys); replicas must share it (`db init --replica-of`).
     pub secret: String,
@@ -162,6 +166,7 @@ impl Database {
                 encryption,
                 durability: None,
                 retention_min_secs: None,
+                erasure_key: None,
                 secret: secret.to_string(),
             };
             let bytes = serde_json::to_vec_pretty(&cfg)?;
@@ -1006,6 +1011,7 @@ mod tests {
             }),
             durability: None,
             retention_min_secs: None,
+            erasure_key: None,
             secret: "07".repeat(32),
         };
         crate::atomic::write_atomic(
@@ -1106,7 +1112,7 @@ mod tests {
             !engine.db().blob_store.exists(alice_chunk),
             "envelope deleted"
         );
-        assert!(covers(&engine.db().root, alice_chunk).unwrap());
+        assert!(covers(engine.db(), alice_chunk).unwrap());
 
         // Index purged for alice; bob still served.
         let after = engine

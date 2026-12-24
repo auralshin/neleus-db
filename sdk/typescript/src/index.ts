@@ -284,7 +284,7 @@ export class Client {
       top_k: opts.topK ?? 10,
       filter: opts.filter ?? null,
     };
-    if (!this.clientKey) return this.tagSpan(at, await this.checkReceipt(await this.json("POST", "/v1/search", body)));
+    if (!this.clientKey) return this.tagSpan(at, await this.checkReceipt(at, await this.json("POST", "/v1/search", body)));
     const crypto = await node("crypto");
     const request = JSON.stringify({ ...body, nonce: toHex(crypto.randomBytes(16)) });
     const key = crypto.createPrivateKey({
@@ -293,7 +293,7 @@ export class Client {
       type: "pkcs8",
     });
     const signature = toHex(crypto.sign(null, new TextEncoder().encode(request), key));
-    return this.tagSpan(at, await this.checkReceipt(await this.json("POST", "/v1/search", { request, signature }), signature));
+    return this.tagSpan(at, await this.checkReceipt(at, await this.json("POST", "/v1/search", { request, signature }), signature));
   }
 
   private async tagSpan(at: string, res: SearchResult): Promise<SearchResult> {
@@ -307,13 +307,14 @@ export class Client {
   }
 
   // With `serverKey`, the receipt must verify and name exactly what was served.
-  private async checkReceipt(res: SearchResult, signature?: string): Promise<SearchResult> {
+  private async checkReceipt(at: string, res: SearchResult, signature?: string): Promise<SearchResult> {
     if (!this.serverKey) return res;
     if (!res.receipt) throw new NeleusError("search returned no receipt; start the server with --sign-key");
     const v = await runVerifier(this.verifier(), ["--public-key", this.serverKey, "--receipt"], JSON.stringify(res.receipt));
     if (!v.valid) throw new NeleusError(`receipt: ${v.error}`);
     const recorded = (v.hits as { chunk: string }[]).map((h) => h.chunk).join();
     if (
+      v.head !== at ||
       v.record !== res.audit_manifest ||
       v.commit !== res.commit ||
       recorded !== res.hits.map((h) => h.chunk).join() ||
@@ -339,9 +340,17 @@ export class Client {
     return r.proof_cbor;
   }
 
-  /** Verify a chunk proof locally with `neleus-verify` (Node only). */
-  verify(proofCbor: string): Promise<{ valid: boolean; anchor?: string; checkpoint?: string; error?: string }> {
-    return runVerifier(this.verifier(), ["--chunk-proof"], proofCbor);
+  /** Verify with `neleus-verify` that the proof shows `chunk` at `commit` (Node only). */
+  async verify(
+    proofCbor: string,
+    commit: string,
+    chunk: string,
+  ): Promise<{ valid: boolean; anchor?: string; checkpoint?: string; error?: string }> {
+    const v = await runVerifier(this.verifier(), ["--chunk-proof"], proofCbor);
+    if (v.valid && (v.commit !== commit || v.chunk !== chunk)) {
+      return { valid: false, error: "the proof is for another commit or chunk" };
+    }
+    return v;
   }
 
   // ---- state ----

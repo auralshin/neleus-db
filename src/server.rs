@@ -7,7 +7,8 @@
 //! - tenant keys: heads under `<tenant>/` only, forced tenant filter,
 //!   no access to blobs/pack/refs endpoints
 //! - single writer mutex; readers run concurrently on commit snapshots
-//! - bounds: headers 64 KiB, JSON 8 MiB, pack 4 GiB, top_k 1000, conns 256
+//! - bounds: headers 64 KiB, JSON 8 MiB, pack 4 GiB, top_k 1000, query 64 KiB,
+//!   conns 256
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -937,10 +938,18 @@ fn principal_id(req: &Request) -> Option<String> {
 
 // ---------- routing ----------
 
+/// A verified client signature and the exact bytes it covers.
+struct Signed {
+    body: String,
+    mu: Vec<u8>,
+    key_id: String,
+    signature: Vec<u8>,
+}
+
 /// A search body, and the client's signature on it. Signed bodies are
 /// `{"request": "<exact JSON>", "signature": "<hex>"}`; an API key with a
 /// client key accepts only those.
-fn signed_search(req: &Request) -> Result<(Value, Option<crate::manifest::SignedRequest>)> {
+fn signed_search(req: &Request) -> Result<(Value, Option<Signed>)> {
     let outer = parse_json(&req.body)?;
     let client_key = req.principal.as_ref().and_then(|p| p.client_key.as_deref());
     let Some(inner) = outer.get("request").and_then(Value::as_str) else {
@@ -968,7 +977,8 @@ fn signed_search(req: &Request) -> Result<(Value, Option<crate::manifest::Signed
     }
     Ok((
         v,
-        Some(crate::manifest::SignedRequest {
+        Some(Signed {
+            body: inner.to_string(),
             mu,
             key_id: client.key_id(),
             signature,
@@ -1413,7 +1423,7 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
 
         ("POST", "/v1/search") => {
             require(req, Role::Reader)?;
-            let (v, request) = signed_search(req)?;
+            let (v, signed) = signed_search(req)?;
             let at = str_field(&v, "at")?;
             // Every search is recorded on a head, so `at` must name one; a past
             // commit is searched via `commit` and still recorded on `at`.
@@ -1431,6 +1441,9 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
                 (v.get("top_k").and_then(Value::as_u64).unwrap_or(10) as usize).min(MAX_TOP_K);
             let filter = scope_filter(req, filter_from(&v)?);
             let query = v.get("query").and_then(Value::as_str);
+            if query.is_some_and(|q| q.len() > crate::engine::MAX_QUERY_BYTES) {
+                bail!("bad request: query exceeds 64 KiB");
+            }
             let embedding: Option<Vec<f32>> = match v.get("embedding") {
                 None | Some(Value::Null) => None,
                 Some(e) => Some(
@@ -1459,6 +1472,15 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
             // write lock: concurrent searches share one record commit, and the
             // commit itself is CAS-safe.
             gate_write(db, req, "search", at)?;
+            let request = match signed {
+                Some(s) => Some(crate::manifest::SignedRequest {
+                    body: db.blob_store.for_head(at).put(s.body.as_bytes())?,
+                    mu: s.mu,
+                    key_id: s.key_id,
+                    signature: s.signature,
+                }),
+                None => None,
+            };
             let found = engine.search_with_request(
                 at,
                 at_commit,
@@ -2196,6 +2218,21 @@ mod tests {
         assert!(!hits.is_empty());
         assert!(search["audit_manifest"].is_string());
 
+        let long = "a ".repeat(crate::engine::MAX_QUERY_BYTES / 2 + 1);
+        let oversized = http_request(
+            &url,
+            "POST",
+            "/v1/search",
+            token,
+            &[("content-type", "application/json")],
+            Some(
+                serde_json::json!({"at": "main", "query": long})
+                    .to_string()
+                    .as_bytes(),
+            ),
+        );
+        assert!(oversized.unwrap_err().to_string().contains("64 KiB"));
+
         // The same search, once its record cannot be written, must not serve hits.
         use std::fs;
         let ref_path = tmp.path().join("db/refs/records/main");
@@ -2633,10 +2670,34 @@ mod tests {
             &first,
             std::slice::from_ref(&receipt),
             Some(&server),
-            &[client],
+            std::slice::from_ref(&client),
         )
         .unwrap();
         assert_eq!((report.not_covered, report.requests_verified), (0, 1));
+
+        // The signature on a record of another query is refused; without the
+        // signed bytes it counts as signed, not as tied to the record.
+        let (entries, _, _) = crate::audit::read_bundle(&first).unwrap();
+        let rebuilt = |name: &str, entries: Vec<(String, Vec<u8>)>| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, crate::audit::build_bundle(&entries, None)).unwrap();
+            crate::audit::reconcile(&path, &[], None, std::slice::from_ref(&client))
+        };
+        let mut forged = qm.clone();
+        forged.query_text = Some(forged.request.as_ref().unwrap().body);
+        let mut with_forged: Vec<_> = entries.clone().into_iter().collect();
+        with_forged.push((
+            "objects/forged".into(),
+            crate::canonical::to_cbor(&forged).unwrap(),
+        ));
+        let err = rebuilt("forged.nelaudit", with_forged).unwrap_err();
+        assert!(err.to_string().contains("another query"), "{err}");
+        let bare = entries
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with("requests/"))
+            .collect();
+        let report = rebuilt("bare.nelaudit", bare).unwrap();
+        assert_eq!((report.requests_verified, report.requests_unbound), (0, 1));
 
         // A replayed envelope is served, but its receipt convicts any bundle
         // that omits it, and a bundle that carries it shows the replay.

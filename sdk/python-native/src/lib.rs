@@ -8,7 +8,7 @@
 //! manifest, commit = db.put_document("main", "kb.md", "policy text")
 //! hits = db.search("main", "policy", mode="hybrid", top_k=5)
 //! proof = db.prove(commit, hits[0]["chunk"])
-//! assert db.verify_proof(proof)["valid"]
+//! assert db.verify_proof(proof, commit, hits[0]["chunk"])["valid"]
 //! ```
 
 use std::path::PathBuf;
@@ -141,8 +141,14 @@ impl Neleus {
         Ok(PyBytes::new_bound(py, &bytes))
     }
 
-    /// Verify a chunk-proof bundle. Returns `{valid, anchor?}`.
-    fn verify_proof<'py>(&self, py: Python<'py>, proof_cbor: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    /// Verify that a proof shows `chunk` at `commit`. Returns `{valid, anchor?}`.
+    fn verify_proof<'py>(
+        &self,
+        py: Python<'py>,
+        proof_cbor: &[u8],
+        commit: &str,
+        chunk: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new_bound(py);
         let proof: neleus_db::ChunkProof = match neleus_db::canonical::from_cbor(proof_cbor) {
             Ok(p) => p,
@@ -152,6 +158,11 @@ impl Neleus {
                 return Ok(d);
             }
         };
+        if proof.commit != parse_hash(commit)? || proof.chunk_hash != parse_hash(chunk)? {
+            d.set_item("valid", false)?;
+            d.set_item("error", "the proof is for another commit or chunk")?;
+            return Ok(d);
+        }
         match neleus_db::verify_chunk_proof(&proof) {
             Ok(anchor) => {
                 d.set_item("valid", true)?;

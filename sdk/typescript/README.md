@@ -15,7 +15,7 @@ const c = connect("neleus://nlk_...@127.0.0.1:7117"); // or new Client(url, { to
 await c.putDocument("main", "kb.md", "policy text", { metadata: { acl: ["group:hr"] } });
 const res = await c.search("main", { query: "reset policy" });
 const proof = await c.prove(res.commit, res.hits[0].chunk);
-const { valid } = await c.verify(proof);
+const { valid } = await c.verify(proof, res.commit, res.hits[0].chunk);
 const bundle = await c.exportBundle("main"); // .nelaudit bytes
 
 await withRun(c, { provider: "anthropic", model: "claude-sonnet-4-6" }, async (run) => {

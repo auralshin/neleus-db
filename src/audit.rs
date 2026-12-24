@@ -237,7 +237,11 @@ pub struct ReconcileReport {
     pub receipts: usize,
     /// Receipts for another head or dated outside the bundle's window.
     pub not_covered: usize,
+    /// Signature valid and the signed bytes name this record's search.
     pub requests_verified: usize,
+    /// Signature valid, but the bundle lacks the signed bytes or the query
+    /// (erased, or withheld), so it is not tied to the record.
+    pub requests_unbound: usize,
     /// Signed requests whose client key was not given.
     pub requests_unverified: usize,
 }
@@ -261,6 +265,7 @@ pub fn reconcile(
         receipts: receipts.len(),
         not_covered: 0,
         requests_verified: 0,
+        requests_unbound: 0,
         requests_unverified: 0,
     };
     for r in receipts {
@@ -282,22 +287,91 @@ pub fn reconcile(
         let Some(hex) = name.strip_prefix("objects/") else {
             continue;
         };
-        let Some(req) = decode_query_manifest(bytes).and_then(|qm| qm.request) else {
+        let Some(qm) = decode_query_manifest(bytes) else {
+            continue;
+        };
+        let Some(req) = &qm.request else {
             continue;
         };
         match clients.iter().find(|c| c.key_id() == req.key_id) {
             Some(c) => {
-                crate::signing::verify_request(&req, c).map_err(|e| {
+                crate::signing::verify_request(req, c).map_err(|e| {
                     anyhow!(
                         "record {hex} was recorded in a client's name without its signature: {e}"
                     )
                 })?;
-                report.requests_verified += 1;
+                let bound =
+                    request_names_record(&entries, &meta.head, &qm, req, c).map_err(|e| {
+                        anyhow!("record {hex} is not the search its client signed: {e}")
+                    })?;
+                if bound {
+                    report.requests_verified += 1;
+                } else {
+                    report.requests_unbound += 1;
+                }
             }
             None => report.requests_unverified += 1,
         }
     }
     Ok(report)
+}
+
+/// Content of a blob the bundle carries under `requests/`, checked against its id.
+fn carried(entries: &HashMap<String, Vec<u8>>, blob: Hash) -> Result<Option<&[u8]>> {
+    let Some(payload) = entries.get(&format!("requests/{blob}")) else {
+        return Ok(None);
+    };
+    if crate::hash::hash_blob(payload) != blob {
+        bail!("carried blob {blob} does not match its id");
+    }
+    Ok(payload.get(crate::blob_store::SALT_LEN..))
+}
+
+/// Do the bytes the client signed ask for the search `qm` records? `false`
+/// when the bundle does not carry them.
+fn request_names_record(
+    entries: &HashMap<String, Vec<u8>>,
+    head: &str,
+    qm: &QueryManifest,
+    req: &crate::manifest::SignedRequest,
+    client: &MlDsaVerifier,
+) -> Result<bool> {
+    let Some(body) = carried(entries, req.body)? else {
+        return Ok(false);
+    };
+    if client.verify_message(body, &req.signature)? != req.mu {
+        bail!("the stored request is not what was signed");
+    }
+    let v: serde_json::Value = serde_json::from_slice(body)?;
+    let field = |k: &str| v.get(k).filter(|x| !x.is_null());
+    if field("at").and_then(|a| a.as_str()) != Some(head) {
+        bail!("signed for another head");
+    }
+    if field("mode").map_or("hybrid", |m| m.as_str().unwrap_or("")) != qm.mode {
+        bail!("signed for another mode");
+    }
+    if field("commit").is_some_and(|c| c.as_str() != Some(qm.commit.to_string().as_str())) {
+        bail!("signed for another commit");
+    }
+    if let Some(h) = qm.query_text {
+        let Some(text) = carried(entries, h)? else {
+            return Ok(false);
+        };
+        if field("query").and_then(|q| q.as_str()).map(str::as_bytes) != Some(text) {
+            bail!("signed for another query");
+        }
+    }
+    if let Some(h) = qm.query_embedding {
+        let Some(stored) = carried(entries, h)? else {
+            return Ok(false);
+        };
+        let signed: Vec<f32> =
+            serde_json::from_value(field("embedding").cloned().unwrap_or_default())?;
+        if to_cbor(&signed)? != stored {
+            bail!("signed for another embedding");
+        }
+    }
+    Ok(true)
 }
 
 /// Leaf of a head's record log.
@@ -571,6 +645,20 @@ fn export_inner(
             db.manifest_store.raw_manifest_bytes(m)?,
         );
     }
+    // What a client signed, with the query it names, while not erased.
+    let mut requests: BTreeMap<Hash, Vec<u8>> = BTreeMap::new();
+    for (_, qm) in &ordered[win_lo..win_hi] {
+        let Some(req) = &qm.request else {
+            continue;
+        };
+        for blob in [Some(req.body), qm.query_text, qm.query_embedding] {
+            if let Some(blob) = blob
+                && let Ok(payload) = db.blob_store.get_payload(blob)
+            {
+                requests.insert(blob, payload);
+            }
+        }
+    }
 
     // Size of the record log a checkpoint pins, checked against the chain.
     let pin_count = |cp: &Checkpoint| -> Result<usize> {
@@ -708,6 +796,9 @@ fn export_inner(
     for (name, bytes) in objects {
         entries.push((format!("objects/{name}"), bytes));
     }
+    for (name, bytes) in requests {
+        entries.push((format!("requests/{name}"), bytes));
+    }
     for (name, bytes) in &checkpoints {
         entries.push((format!("checkpoints/{name}"), bytes.clone()));
     }
@@ -769,7 +860,7 @@ pub fn export_bytes(
     outcome
 }
 
-fn build_bundle(entries: &[(String, Vec<u8>)], signer: Option<&MlDsaSigner>) -> Vec<u8> {
+pub(crate) fn build_bundle(entries: &[(String, Vec<u8>)], signer: Option<&MlDsaSigner>) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(BUNDLE_MAGIC);
     out.extend_from_slice(&BUNDLE_VERSION.to_le_bytes());

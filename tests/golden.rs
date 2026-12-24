@@ -120,6 +120,7 @@ fn golden_encodings() {
             mu: vec![8; 64],
             key_id: "ml-dsa-65:k".into(),
             signature: vec![9; 3309],
+            body: h(36),
         }),
     };
     let run = RunManifest {
@@ -206,7 +207,7 @@ fn golden_encodings() {
         ),
         (
             "query",
-            "9c94f5e77ef21f01a08c9ca163ee247551397adf0feed9525ba89cb4b1a2db04",
+            "c198141fa84538e0e70b6bc2c98f1508d2092ddbf39c34cf687441c4847d1f92",
         ),
         (
             "run",

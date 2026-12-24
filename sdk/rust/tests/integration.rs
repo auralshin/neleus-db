@@ -171,9 +171,11 @@ fn health_and_ingest_search_prove_verify() {
     assert!(!res.audit_manifest.is_empty());
 
     let proof = c.prove(&res.commit, &res.hits[0].chunk, true, None).unwrap();
-    let verdict = c.verify(&proof).unwrap();
+    let verdict = c.verify(&proof, &res.commit, &res.hits[0].chunk).unwrap();
     assert!(verdict.valid, "{verdict:?}");
     assert_eq!(verdict.anchor.as_deref(), Some("doc"));
+    let other = c.verify(&proof, &res.commit, &res.commit).unwrap();
+    assert!(!other.valid, "a proof for another chunk passed");
 }
 
 #[test]

@@ -29,7 +29,8 @@ Retrieval (HTTP only):
     client = neleus.connect("neleus://nlk_...@127.0.0.1:7117")
     hits = client.search("main", query="reset policy", top_k=5)
     proof = client.prove(hits["commit"], hits["hits"][0]["chunk"])
-    assert client.verify(proof)["valid"]
+    hit = hits["hits"][0]["chunk"]
+    assert client.verify(proof, hits["commit"], hit)["valid"]
 """
 
 from __future__ import annotations
@@ -358,7 +359,7 @@ class Client:
             "top_k": top_k, "filter": filter,
         })
         if self._server_key is not None:
-            self._check_receipt(res)
+            self._check_receipt(res, at)
         if _otel is not None:
             _otel.get_current_span().set_attributes({
                 "neleus.head": at, "neleus.commit": res["commit"],
@@ -366,7 +367,7 @@ class Client:
             })
         return res
 
-    def _check_receipt(self, res: dict) -> None:
+    def _check_receipt(self, res: dict, at: str) -> None:
         receipt = res.get("receipt")
         if receipt is None:
             raise NeleusError("search returned no receipt; start the server with --sign-key")
@@ -375,8 +376,8 @@ class Client:
         if not v.get("valid"):
             raise NeleusError(f"receipt: {v.get('error')}")
         recorded = [h["chunk"] for h in v["hits"]]
-        if (v["record"] != res["audit_manifest"] or v["commit"] != res["commit"]
-                or recorded != [h["chunk"] for h in res["hits"]]):
+        if (v["head"] != at or v["record"] != res["audit_manifest"]
+                or v["commit"] != res["commit"] or recorded != [h["chunk"] for h in res["hits"]]):
             raise NeleusError("the server's receipt does not match what it served")
 
     def prove(
@@ -390,9 +391,12 @@ class Client:
         out = self._t.request("POST", "/v1/proofs/chunk", body)
         return out["proof_cbor"]
 
-    def verify(self, proof_cbor: str) -> dict:
-        """Verify a chunk proof locally with `neleus-verify`."""
-        return _run_verifier(self._verifier, ["--chunk-proof"], proof_cbor)
+    def verify(self, proof_cbor: str, commit: str, chunk: str) -> dict:
+        """Verify with `neleus-verify` that the proof shows `chunk` at `commit`."""
+        v = _run_verifier(self._verifier, ["--chunk-proof"], proof_cbor)
+        if v.get("valid") and (v.get("commit"), v.get("chunk")) != (commit, chunk):
+            return {"valid": False, "error": "the proof is for another commit or chunk"}
+        return v
 
     def session_append(
         self, head: str, session_id: str, content: str, *,

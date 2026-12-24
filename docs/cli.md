@@ -12,11 +12,21 @@ authoritative.
 - `db unpack <input> [--force] [--verify-only]`: Restore from a pack, or only check it.
 - `db repack`: Consolidate loose objects into packs.
 - `db packs`: List pack files.
-- `db gc [--prune] [--grace-secs <n>]`: Report unreachable objects; delete with `--prune`. Grace default 3600.
+- `db gc [--prune] [--grace-secs <n>]`: Report unreachable objects and index files no head's newest indexed commit uses; delete with `--prune`. Grace default 3600. A later search at an old commit, or `audit replay`, rebuilds the index for that history.
 - `db pull --remote <url> [--token-env <VAR>]`: Pull objects and fast-forward refs from a peer.
 - `db push --remote <url> [--token-env <VAR>]`: Push to a peer (fast-forward only).
 
 `--token-env` defaults to `NELEUS_DB_TOKEN`; the remote needs an admin key.
+
+Replication is one-way. The receiving side also takes the sender's search
+records, event log and witness cosignatures, and carries out erasures the
+sender logged. A replica is a standby: a merge is refused once both sides hold
+search records or events the other lacks, and the replica must then be
+recreated with `db init --replica-of`. Keep policies off a replica: a violation
+it logs is an event the sender lacks. Content erased on the sender since the
+replica's last pull stays on the replica until its next pull. A merge carries
+out the sender's erasures without the `erasure` policy gate; set an erasure key
+(`erasure set-key`) so only signed ones are accepted.
 
 S3 remotes: `<url>` may be `s3://<bucket>/<object key>` for `--replica-of`,
 `pull` and `push`. They run the `aws` CLI (v2, with `put-object --if-match`),
@@ -128,6 +138,7 @@ hash is printed.
 - `erasure request --subject <id> [--reason request|ttl|account-closure] [--sign-key <seed>]`: Shred the subject's content; commit hashes stay intact.
 - `erasure list`: List erasure records.
 - `erasure verify --public-key <hex>`: Check every erasure record's signature; an unsigned record fails.
+- `erasure set-key --public-key <hex>`: From the next open on, accept only erasures signed by this key, and treat a missing blob as erased only when such a record names it. Refused while an earlier erasure does not verify under the key. Replicas made with `--replica-of` copy it.
 
 Blobs are overwritten with zeros and unlinked; the overwrite is best-effort on
 copy-on-write filesystems and SSDs. Encryption at rest does not strengthen
@@ -177,7 +188,10 @@ neleus-verify --chunk-proof <file> [--public-key <hex>] [--anchor <checkpoint>] 
 ```
 
 `--receipts` checks saved receipts against the bundle; `--client-key` checks
-signed requests by those clients, with or without receipts. `--quorum`
+signed requests by those clients, with or without receipts: each signature
+must verify, and the signed bytes the bundle carries must name the record's
+head, mode, pinned commit and query. A request whose bytes were erased is
+counted apart, as signed but not tied to its record. `--quorum`
 defaults to every `--witness`. With `--chunk-proof`, `--anchor` requires the
 proof to be anchored in that checkpoint.
 

@@ -137,6 +137,9 @@ pub struct SignedRequest {
     pub key_id: String,
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
+    /// Blob of the exact signed bytes, erased with the query: with it a
+    /// verifier ties the signature to this record's head, mode and query.
+    pub body: Hash,
 }
 
 /// Retrieval audit record: principal, query, commit, returned chunks.
@@ -488,6 +491,7 @@ impl ManifestReferences for QueryManifest {
         if let Some(h) = self.query_embedding {
             out.push(h);
         }
+        out.extend(self.request.as_ref().map(|r| r.body));
         out.extend(self.hits.iter().map(|h| h.chunk));
         out
     }

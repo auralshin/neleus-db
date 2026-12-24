@@ -20,7 +20,11 @@ erasure record.
 neleus-db --db ./db erasure request --subject user-123 [--reason request] [--sign-key k.key]
 neleus-db --db ./db erasure list
 neleus-db --db ./db erasure verify --public-key <hex>
+neleus-db --db ./db erasure set-key --public-key <hex>
 ```
+
+After `set-key`, an erasure must be signed by that key, and a missing blob
+counts as erased only when a record signed by it names the blob.
 
 HTTP: `POST /v1/erasure { subject, reason? }` (admin, untenanted) and
 `GET /v1/erasure`. The record is signed when `serve` runs with `--sign-key`.
@@ -33,7 +37,7 @@ neleus walks the first-parent history of every head and collects:
 - a document's original bytes and chunk blobs
 - a standalone chunk's text and embedding
 - the query text and embedding of any retrieval record whose hits include
-  the subject's chunks
+  the subject's chunks, and the client-signed request bytes of that record
 
 Blobs also referenced by another subject's content (through dedup) are kept.
 The rest are overwritten with zeros, deleted from loose files, and rewritten

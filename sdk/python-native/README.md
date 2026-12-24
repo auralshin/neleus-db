@@ -17,7 +17,7 @@ db = n.Neleus("./agent_db")  # opens or initializes
 manifest, commit = db.put_document("main", "kb.md", "policy text")
 hits = db.search("main", "policy", mode="hybrid", top_k=5)
 proof = db.prove(commit, hits[0]["chunk"])
-assert db.verify_proof(proof)["valid"]
+assert db.verify_proof(proof, commit, hits[0]["chunk"])["valid"]
 db.checkpoint("main")
 db.audit_export("main", "q1.nelaudit")
 db.session_append("main", "s1", "hello", role="user", ttl_secs=3600)
@@ -27,7 +27,7 @@ Methods:
 
 - `put_document(head, source, text, chunk_size=512, overlap=None, author="agent")`
 - `search(head, query=None, embedding=None, mode="hybrid", top_k=10, commit=None, principal=None)`
-- `prove(commit, chunk, include_content=True)`, `verify_proof(proof_cbor)`
+- `prove(commit, chunk, include_content=True)`, `verify_proof(proof_cbor, commit, chunk)`
 - `commit(head, message, manifests=None, author="agent")`
 - `record_query(head, query, top_k=10, principal=None)`
 - `checkpoint(head)`, `audit_export(head, out)`
