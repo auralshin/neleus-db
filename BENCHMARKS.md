@@ -2,8 +2,7 @@
 
 Machine: Apple M3 Pro, 18 GB, macOS 27.0.1, APFS, rustc 1.97.1. Each figure
 is the median of three runs of `benches/tools/run-all.sh`, which also writes
-the raw Criterion estimates and a min/max summary. `paper.tex` §8 reports the
-same run.
+the raw Criterion estimates and a min/max summary.
 
 Configurations:
 

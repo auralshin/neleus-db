@@ -1,5 +1,5 @@
 #!/bin/sh
-# Every benchmark the paper cites, `runs` times per configuration, with raw
+# Every reported benchmark, `runs` times per configuration, with raw
 # Criterion estimates and stderr logs archived under <out>/<config>/run<N>/.
 # Usage: benches/tools/run-all.sh <out> [runs] [first]; NELEUS_BENCH_DATA for datasets.
 set -eu

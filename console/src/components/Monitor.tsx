@@ -10,7 +10,7 @@ const MAX_FEED = 200;
 
 type FeedState = "live" | "err" | "off";
 
-// Surface 6 — the live operational surface. Periodic policy evaluation plus a
+// Live view. Periodic policy evaluation plus a
 // long-polled violation feed.
 export function Monitor({ conn, onStatus }: { conn: Conn; onStatus: (m: string, err?: boolean) => void }) {
   const [report, setReport] = useState<EvalReport | null>(null);

@@ -3,7 +3,7 @@ import type { Conn, NeleusEvent, ViolationData } from "../lib/api";
 import { fmtTime } from "../lib/api";
 import { EnforcedBadge, Pill } from "./ui";
 
-// Surface 7 — the violation log. Past policy.violation events, newest first,
+// The violation log. Past policy.violation events, newest first,
 // each row expandable to its raw tamper-evident record.
 export function Violations({ conn, onStatus }: { conn: Conn; onStatus: (m: string, err?: boolean) => void }) {
   const [events, setEvents] = useState<NeleusEvent[] | null>(null);
