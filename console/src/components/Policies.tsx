@@ -3,7 +3,7 @@ import type { Conn, PolicySet, Policy } from "../lib/api";
 import { fmtTime } from "../lib/api";
 import { ModeBadge } from "./ui";
 
-// Surface 5 — the policy-as-code workflow. View the active PolicySet as glass
+// The policy-as-code workflow. View the active PolicySet as glass
 // cards, or edit the whole set as JSON and POST it back (ADMIN only).
 export function Policies({ conn, onStatus }: { conn: Conn; onStatus: (m: string, err?: boolean) => void }) {
   const [set, setSet] = useState<PolicySet | null>(null);

@@ -89,8 +89,7 @@ fn q2_checkpoint_chain(c: &mut Criterion) {
 
 // ---------------------------------------------------------------- Q3/Q4
 // The auditor's real cost: a cold process verifying a bundle it was handed,
-// with no database and no warm cache. Also the O(R) growth curve the paper
-// previously reported only as a single point.
+// with no database and no warm cache. Also the O(R) growth curve.
 
 fn build_bundle(dir: &std::path::Path, retrievals: usize) -> (std::path::PathBuf, u64) {
     let root = dir.join(format!("db{retrievals}"));
@@ -188,7 +187,7 @@ fn q3_q4_auditor(c: &mut Criterion) {
     }
 
     // Q3: cold *state* proof -- a freshly opened database with empty caches,
-    // versus the warm path the paper previously reported.
+    // versus the warm path.
     {
         let root = dir.path().join("state");
         common::init_db(&root);

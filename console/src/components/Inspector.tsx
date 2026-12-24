@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Conn } from "../lib/api";
 
-// Surface 4 — the engineer's trace tool. Enter commit + chunk, get the proof
+// Proof inspector. Enter commit + chunk, get the proof
 // chain and a verification. The same bundle verifies offline.
 export function Inspector({ conn, onStatus }: { conn: Conn; onStatus: (m: string, err?: boolean) => void }) {
   const [commit, setCommit] = useState("");

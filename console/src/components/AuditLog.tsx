@@ -3,7 +3,7 @@ import type { Conn, AuditRecord } from "../lib/api";
 import { fmtTime, download } from "../lib/api";
 import { short } from "./ui";
 
-// Surface 2 — the audit log + export. Each row is a content-addressed
+// The audit log and its export. Each row is a content-addressed
 // QueryManifest; export produces an offline-verifiable .nelaudit bundle.
 export function AuditLog({ conn, onStatus }: { conn: Conn; onStatus: (m: string, err?: boolean) => void }) {
   const [head, setHead] = useState("main");

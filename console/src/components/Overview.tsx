@@ -3,7 +3,7 @@ import type { Conn, ComplianceSummary } from "../lib/api";
 import { fmtTime } from "../lib/api";
 import { Card, Panel, Pill } from "./ui";
 
-// Surface 1 — the CCO's morning view. One load-bearing signal (chain intact),
+// Overview. One signal first (chain intact),
 // then agent activity and retention.
 export function Overview({ conn, onStatus }: { conn: Conn; onStatus: (m: string, err?: boolean) => void }) {
   const [summary, setSummary] = useState<ComplianceSummary | null>(null);
