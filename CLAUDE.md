@@ -15,7 +15,9 @@ enforcement), `src/events.rs` (tamper-evident event log), `src/audit.rs`
 (retrieval records, audit bundles), `src/checkpoint.rs` + `src/merkle.rs`
 (checkpoint log with RFC 6962 roots), `src/cas.rs` (content-addressed object
 files), `src/sync.rs` (replication), `src/s3.rs` (S3 remote through the
-`aws` CLI), `src/mcp.rs` (MCP server over stdio).
+`aws` CLI), `src/mcp.rs` (MCP server over stdio), `src/runs.rs` (run history:
+lists, filters, stats, labels, datasets), `src/ingest.rs` (Claude Code hook
+events and OTLP spans as runs), `src/report.rs` (single-file trace reports).
 UI source in `console/`, SDKs in
 `sdk/{python,typescript,rust,python-native}`. `tests/adversarial.rs` pins what
 verification detects, including seeded tamper-injection trials.
@@ -65,6 +67,14 @@ verification detects, including seeded tamper-injection trials.
   fallback); head and staging refs are `write_atomic` without WAL; checkpoint
   refs keep WAL.
 - BM25 statistics are scoped to what the caller may see.
+- Every commit numbers the runs, labels and datasets it introduces in lists
+  under `__log__/` in the head's state (`Database::create_commit_at_head`); a
+  manifest the head already holds is not numbered again and list times never
+  go back. Run queries answer "as of commit X" from those lists and are not
+  recorded as searches.
+- Run reads take content only from blobs salted for the head's namespace
+  (`runs::own`), and refuse a run whose own blobs belong to another.
+- Derived run flags are computed on read, never stored in the hashed record.
 - Unit tests skip fsync (`cfg!(test)` in `atomic.rs`); the lib suite runs in
   about 20 s.
 

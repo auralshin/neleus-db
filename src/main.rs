@@ -168,6 +168,105 @@ enum Commands {
         #[command(subcommand)]
         command: AuditCommands,
     },
+    /// Record a Claude Code hook event read from stdin as a run. Wire it up
+    /// with `hook install`.
+    Hook {
+        #[arg(long, default_value = "main")]
+        head: String,
+        #[command(subcommand)]
+        command: Option<HookCommands>,
+    },
+    /// Run history: record, list, show, count, compare, label, export.
+    Runs {
+        #[arg(long, default_value = "main")]
+        head: String,
+        #[command(subcommand)]
+        command: RunsCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HookCommands {
+    /// Add the hook to a Claude Code settings file.
+    Install {
+        #[arg(long, default_value = ".claude/settings.local.json")]
+        settings: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RunsCommands {
+    /// Record a run from JSON (the fields of `POST /v1/runs`); `-` reads stdin.
+    Put {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// List runs, newest first. Filters: `--where key=value`, e.g.
+    /// `status=error`, `tool=search`, `agent=…`, `flag=repeated_call`, `from=<unix>`.
+    List {
+        #[arg(long = "where")]
+        filters: Vec<String>,
+    },
+    /// One run with its content, or every run of a trace in order.
+    Show {
+        #[arg(long, conflicts_with = "trace")]
+        run: Option<String>,
+        #[arg(long)]
+        trace: Option<String>,
+    },
+    /// Totals and counts per `--group-by` (tool, error, agent, model, flag, ...).
+    Stats {
+        #[arg(long)]
+        group_by: Option<String>,
+        #[arg(long = "where")]
+        filters: Vec<String>,
+    },
+    /// What differs between two runs.
+    Diff { a: String, b: String },
+    /// Put a label on a run, e.g. `resolved` or `wrong_answer`.
+    Label { run: String, label: String },
+    /// Matching runs as JSON lines, oldest first.
+    Export {
+        #[arg(long = "where")]
+        filters: Vec<String>,
+        /// Include each run's text, not only its hashes.
+        #[arg(long)]
+        content: bool,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Fix the matching runs as a named dataset; without `--name`, list
+    /// datasets or show one.
+    Dataset {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, conflicts_with = "name")]
+        show: Option<String>,
+        #[arg(long = "where")]
+        filters: Vec<String>,
+    },
+    /// A run as a test case: inputs, recorded tool answers, recorded output.
+    Fixture { run: String },
+    /// Store a lesson drawn from runs as a searchable document of type `lesson`.
+    Lesson {
+        #[arg(long)]
+        text: String,
+        #[arg(long = "run", required = true)]
+        runs: Vec<String>,
+    },
+    /// A trace as one HTML file that `neleus-verify --report` checks offline.
+    Report {
+        #[arg(long)]
+        trace: String,
+        #[arg(long)]
+        out: PathBuf,
+        /// Leave out all prompts, tool data and outputs.
+        #[arg(long)]
+        no_content: bool,
+        /// Leave out one piece of content, by hash. Repeatable.
+        #[arg(long)]
+        withhold: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1101,6 +1200,13 @@ fn main() -> Result<()> {
                         parent_span: None,
                         delegated_from: None,
                         subject: None,
+                        kind: None,
+                        error: None,
+                        usage: None,
+                        duration_ms: None,
+                        tools: None,
+                        origin: None,
+                        raw: None,
                     };
                     let h = db.manifest_store.put_manifest(&run)?;
                     emit(
@@ -2121,6 +2227,16 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Hook { head, command } => match command {
+            Some(HookCommands::Install { settings }) => hook_install(&db_path, &head, &settings)?,
+            // An observer: a failure here must not stop or steer the agent.
+            None => {
+                if let Err(e) = hook_record(&db_path, &head) {
+                    eprintln!("neleus-db hook: {e:#}");
+                }
+            }
+        },
+        Commands::Runs { head, command } => run_runs(&db_path, &head, json_output, command)?,
         Commands::Session { command } => {
             let db = Database::open(&db_path)?;
             let sessions = neleus_db::SessionStore::new(&db);
@@ -2326,6 +2442,264 @@ fn await_webhook(posted: Option<std::thread::JoinHandle<()>>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !posted.is_finished() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+const HOOK_EVENTS: [&str; 5] = [
+    "UserPromptSubmit",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Stop",
+    "SubagentStop",
+];
+
+fn hook_record(db_path: &std::path::Path, head: &str) -> Result<()> {
+    let event: serde_json::Value = serde_json::from_reader(std::io::stdin())?;
+    let engine = neleus_db::Engine::open(db_path)?;
+    let db = engine.db();
+    let now = neleus_db::clock::now_unix()?;
+    let Some(run) = neleus_db::ingest::from_hook(db, head, &event, now)? else {
+        return Ok(());
+    };
+    enforce_cli_write(db, "runs", head, true)?;
+    neleus_db::runs::record(&engine, head, "hook", "claude-code hook", &[run], true)?;
+    Ok(())
+}
+
+fn hook_install(db_path: &std::path::Path, head: &str, settings: &std::path::Path) -> Result<()> {
+    let quote = |p: &std::path::Path| -> Result<String> {
+        let p = p.to_str().ok_or_else(|| anyhow!("path is not UTF-8"))?;
+        if p.contains('\'') {
+            return Err(anyhow!("path contains a quote: {p}"));
+        }
+        Ok(format!("'{p}'"))
+    };
+    let command = format!(
+        "{} --db {} hook --head {}",
+        quote(&std::env::current_exe()?)?,
+        quote(&fs::canonicalize(db_path)?)?,
+        quote(std::path::Path::new(head))?
+    );
+    let mut root: serde_json::Value = match fs::read_to_string(settings) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| anyhow!("{} is not valid JSON: {e}", settings.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e.into()),
+    };
+    let mut added = 0;
+    for event in HOOK_EVENTS {
+        let groups = &mut root["hooks"][event];
+        if groups.is_null() {
+            *groups = serde_json::json!([]);
+        }
+        let groups = groups
+            .as_array_mut()
+            .ok_or_else(|| anyhow!("hooks.{event} is not a list"))?;
+        if groups.iter().any(|g| g.to_string().contains(&command)) {
+            continue;
+        }
+        // Background, so a slow disk never holds the agent up.
+        groups.push(serde_json::json!({"hooks": [
+            {"type": "command", "command": command, "timeout": 10, "async": true}
+        ]}));
+        added += 1;
+    }
+    if let Some(dir) = settings.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(settings, serde_json::to_string_pretty(&root)? + "\n")?;
+    println!("{added} hooks added to {}", settings.display());
+    Ok(())
+}
+
+/// `key=value` pairs as a JSON object; times and counts become numbers.
+fn where_json(filters: &[String]) -> Result<serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    for f in filters {
+        let (k, v) = f
+            .split_once('=')
+            .ok_or_else(|| anyhow!("--where takes key=value, got '{f}'"))?;
+        let numeric = ["from", "to", "limit", "after", "bucket", "expect_every"].contains(&k);
+        let value = match v.parse::<u64>() {
+            Ok(n) if numeric => serde_json::json!(n),
+            _ => serde_json::json!(v),
+        };
+        out.insert(k.to_string(), value);
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+/// A trace as text: one block per record, tool calls indented.
+fn print_timeline(v: &serde_json::Value) {
+    let text = |b: &serde_json::Value| -> String {
+        let line: String = b["text"]
+            .as_str()
+            .unwrap_or("(not stored)")
+            .chars()
+            .take(160)
+            .collect();
+        line.replace('\n', " ")
+    };
+    let runs = match v["runs"].as_array() {
+        Some(runs) => runs.clone(),
+        None => vec![v.clone()],
+    };
+    if let Some(c) = v.get("covered") {
+        println!(
+            "trace {}: {} records as of commit {}",
+            v["trace"].as_str().unwrap_or(""),
+            c["runs_at_commit"],
+            c["commit"].as_str().unwrap_or("")
+        );
+    }
+    for (i, r) in runs.iter().enumerate() {
+        let what = match (r["kind"].as_str(), r["model"].as_str()) {
+            (Some(k), _) => k.to_string(),
+            (None, Some(m)) => format!("model {m}"),
+            _ => "run".into(),
+        };
+        let run = r["run"].as_str().unwrap_or("");
+        let flags: Vec<&str> = r["flags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.as_str())
+            .collect();
+        println!("\n{}. {what}  {}", i + 1, &run[..run.len().min(12)]);
+        if let Some(e) = r["error"].as_str() {
+            println!("    FAILED: {e}");
+        }
+        if !flags.is_empty() {
+            println!("    flags: {}", flags.join(", "));
+        }
+        if r["kind"].is_null() || r["kind"] == "prompt" {
+            println!("    prompt: {}", text(&r["prompt"]));
+        }
+        for c in r["tool_calls"].as_array().into_iter().flatten() {
+            let status = match c["error"].as_str() {
+                Some(e) => format!("FAILED: {e}"),
+                None if c["output"].is_null() => "no result".into(),
+                None => text(&c["output"]),
+            };
+            println!(
+                "    tool {}({}) -> {status}",
+                c["tool"].as_str().unwrap_or(""),
+                text(&c["input"])
+            );
+        }
+        for o in r["outputs"].as_array().into_iter().flatten() {
+            println!("    output: {}", text(o));
+        }
+    }
+}
+
+fn run_runs(
+    db_path: &std::path::Path,
+    head: &str,
+    json_output: bool,
+    command: RunsCommands,
+) -> Result<()> {
+    use neleus_db::runs;
+    use serde_json::json;
+    let engine = neleus_db::Engine::open(db_path)?;
+    let db = engine.db();
+    let print = |v: serde_json::Value| -> Result<()> {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        Ok(())
+    };
+    match command {
+        RunsCommands::Put { file } => {
+            let text = if file.as_os_str() == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else {
+                fs::read_to_string(&file)?
+            };
+            let v: serde_json::Value = serde_json::from_str(&text)?;
+            enforce_cli_write(db, "runs", head, runs::has_provenance(&v))?;
+            let run = runs::build(db, head, &v, neleus_db::clock::now_unix()?)?;
+            let message = match v["message"].as_str() {
+                Some(m) => m.to_string(),
+                None => format!("{} run", run.model),
+            };
+            let author = v["author"].as_str().unwrap_or("cli");
+            let (manifest, commit) = if v["commit"].as_bool().unwrap_or(true) {
+                let (hashes, commit) =
+                    runs::record(&engine, head, author, &message, &[run], false)?;
+                (hashes[0], commit)
+            } else {
+                (db.manifest_store.put_manifest(&run)?, None)
+            };
+            print(
+                json!({"manifest": manifest.to_string(), "commit": commit.map(|c| c.to_string())}),
+            )
+        }
+        RunsCommands::List { filters } => print(runs::list(&engine, head, &where_json(&filters)?)?),
+        RunsCommands::Show { run, trace } => {
+            let shown = runs::show(&engine, head, &json!({"run": run, "trace": trace}))?;
+            if json_output {
+                return print(shown);
+            }
+            print_timeline(&shown);
+            Ok(())
+        }
+        RunsCommands::Report {
+            trace,
+            out,
+            no_content,
+            withhold,
+        } => {
+            let withhold = withhold
+                .iter()
+                .map(|h| h.parse())
+                .collect::<Result<Vec<Hash>>>()?;
+            let report = neleus_db::report::build(db, head, &trace, no_content, &withhold)?;
+            fs::write(&out, neleus_db::report::html(&report)?)?;
+            print(json!({"out": out, "trace": trace}))
+        }
+        RunsCommands::Stats { group_by, filters } => {
+            let mut v = where_json(&filters)?;
+            v["group_by"] = json!(group_by);
+            print(runs::stats(&engine, head, &v)?)
+        }
+        RunsCommands::Diff { a, b } => print(runs::diff(&engine, head, &json!({"a": a, "b": b}))?),
+        RunsCommands::Label { run, label } => {
+            enforce_cli_write(db, "runs", head, true)?;
+            let v = json!({"run": run, "label": label});
+            print(runs::label(&engine, head, Some("cli"), &v)?)
+        }
+        RunsCommands::Export {
+            filters,
+            content,
+            out,
+        } => {
+            let mut v = where_json(&filters)?;
+            v["content"] = json!(content);
+            let lines = runs::export(&engine, head, &v)?;
+            fs::write(&out, &lines)?;
+            print(json!({"out": out, "bytes": lines.len()}))
+        }
+        RunsCommands::Dataset {
+            name,
+            show,
+            filters,
+        } => match name {
+            Some(name) => {
+                enforce_cli_write(db, "runs", head, true)?;
+                let mut v = where_json(&filters)?;
+                v["name"] = json!(name);
+                print(runs::dataset_create(&engine, head, "cli", &v)?)
+            }
+            None => print(runs::datasets(&engine, head, &json!({"dataset": show}))?),
+        },
+        RunsCommands::Fixture { run } => print(runs::fixture(&engine, head, &json!({"run": run}))?),
+        RunsCommands::Lesson {
+            text,
+            runs: sources,
+        } => {
+            enforce_cli_write(db, "documents", head, false)?;
+            let v = json!({"text": text, "runs": sources});
+            print(runs::lesson(&engine, head, "cli", None, &v)?)
+        }
     }
 }
 

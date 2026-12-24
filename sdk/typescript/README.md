@@ -27,7 +27,10 @@ await withRun(c, { provider: "anthropic", model: "claude-sonnet-4-6" }, async (r
 Methods: `health`, `blobPut`, `blobGet`, `chunkText`, `putDocument`,
 `commit`, `search` (`{ query, embedding, mode, topK, filter, commit }`),
 `prove`, `verify`, `stateGet`, `stateSet`, `sessionAppend`, `sessionList`,
-`checkpoint`, `auditQueries`, `exportBundle`, `run`. Errors throw
+`checkpoint`, `auditQueries`, `exportBundle`, `run` (builder: `prompt`,
+`toolCall`, `usage`, `error`, `input`, `output`), `runs`, `runStats`,
+`runShow`, `runLabel`, `lesson`. `withRun` records a throw as the run's error
+and rethrows. Errors throw
 `NeleusError` with `.code`, `.hint`, `.status`.
 
 Embeddings: `new Client(url, { token, embed })` stores a vector per chunk in

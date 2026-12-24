@@ -31,10 +31,9 @@ impl Http {
         content_type: Option<&str>,
         body: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
-        let rest = self
-            .base
-            .strip_prefix("http://")
-            .ok_or_else(|| Error::Url("only http:// URLs are supported (use a TLS proxy)".into()))?;
+        let rest = self.base.strip_prefix("http://").ok_or_else(|| {
+            Error::Url("only http:// URLs are supported (use a TLS proxy)".into())
+        })?;
         let host_port = rest.split('/').next().unwrap_or(rest);
         let addr = if host_port.contains(':') {
             host_port.to_string()
@@ -46,18 +45,26 @@ impl Http {
         stream.set_read_timeout(Some(self.timeout)).ok();
         stream.set_write_timeout(Some(self.timeout)).ok();
 
-        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {host_port}\r\nconnection: close\r\n");
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nhost: {host_port}\r\nconnection: close\r\n");
         if let Some(token) = &self.token {
             req.push_str(&format!("authorization: Bearer {token}\r\n"));
         }
         if let Some(ct) = content_type {
             req.push_str(&format!("content-type: {ct}\r\n"));
         }
-        req.push_str(&format!("content-length: {}\r\n\r\n", body.map_or(0, |b| b.len())));
+        req.push_str(&format!(
+            "content-length: {}\r\n\r\n",
+            body.map_or(0, |b| b.len())
+        ));
 
-        stream.write_all(req.as_bytes()).map_err(|e| Error::Io(e.to_string()))?;
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| Error::Io(e.to_string()))?;
         if let Some(body) = body {
-            stream.write_all(body).map_err(|e| Error::Io(e.to_string()))?;
+            stream
+                .write_all(body)
+                .map_err(|e| Error::Io(e.to_string()))?;
         }
         stream.flush().map_err(|e| Error::Io(e.to_string()))?;
 
@@ -90,7 +97,12 @@ impl Http {
             };
             let message =
                 field("error").unwrap_or_else(|| String::from_utf8_lossy(&payload).to_string());
-            return Err(Error::Status { status, message, code: field("code"), hint: field("hint") });
+            return Err(Error::Status {
+                status,
+                message,
+                code: field("code"),
+                hint: field("hint"),
+            });
         }
         Ok(payload)
     }

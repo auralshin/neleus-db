@@ -165,6 +165,25 @@ maybe("run capture records a manifest", async () => {
   assert.ok(out.manifest);
 });
 
+maybe("run history lists failures and labels them", async () => {
+  const c = new Client(url, { token });
+  const run = c.run({ head: "hist", provider: "anthropic", model: "m", traceId: "t1" });
+  run.prompt("look it up");
+  run.toolCall({ tool: "search", input: { q: "x" }, error: "timeout", durationMs: 30 });
+  run.usage({ inputTokens: 12, outputTokens: 3 });
+  const { manifest } = await run.commit();
+
+  const failed = await c.runs("hist", { status: "error" });
+  assert.equal(failed.runs[0].run, manifest);
+  assert.deepEqual(failed.runs[0].flags, ["tool_error"]);
+  await c.runLabel("hist", manifest, "wrong_answer");
+  const byError = await c.runStats("hist", "error");
+  assert.equal(byError.groups[0].key, "timeout");
+  const trace = await c.runShow("hist", { trace: "t1" });
+  assert.deepEqual(trace.runs[0].labels, ["wrong_answer"]);
+  assert.equal(trace.runs[0].tool_calls[0].input.text, '{"q":"x"}');
+});
+
 maybe("session round-trip", async () => {
   const c = new Client(url, { token });
   await c.sessionAppend("main", "s1", "hello", { role: "user", ttlSecs: 3600 });

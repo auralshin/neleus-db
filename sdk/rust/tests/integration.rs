@@ -8,6 +8,7 @@ use neleus_client::{Client, DocOpts, SearchOpts};
 use neleus_db::auth::{Role, add_key};
 use neleus_db::server::{ServerConfig, ServerHandle, start};
 use neleus_db::{Database, Engine};
+use serde_json::json;
 use tempfile::TempDir;
 
 struct Fixture {
@@ -224,6 +225,31 @@ fn run_capture_records_a_manifest() {
         .unwrap();
     assert!(out["manifest"].is_string());
     assert!(out["commit"].is_string());
+}
+
+#[test]
+fn run_history_lists_failures_and_labels_them() {
+    let f = serve();
+    let c = client(&f);
+    let out = c
+        .run("anthropic", "m")
+        .trace_id("t1")
+        .prompt("look it up")
+        .tool_call("search", json!({"q": "x"}), json!(null), Some("timeout"), Some(30))
+        .usage(12, 3, None)
+        .commit()
+        .unwrap();
+    let run = out["manifest"].as_str().unwrap();
+
+    let failed = c.runs("main", json!({"status": "error"})).unwrap();
+    assert_eq!(failed["runs"][0]["run"], run);
+    assert_eq!(failed["runs"][0]["flags"], json!(["tool_error"]));
+    c.run_label("main", run, "wrong_answer").unwrap();
+    let by_error = c.run_stats("main", json!({"group_by": "error"})).unwrap();
+    assert_eq!(by_error["groups"][0]["key"], "timeout");
+    let trace = c.run_show("main", json!({"trace": "t1"})).unwrap();
+    assert_eq!(trace["runs"][0]["labels"], json!(["wrong_answer"]));
+    assert_eq!(trace["runs"][0]["tool_calls"][0]["input"]["text"], r#"{"q":"x"}"#);
 }
 
 #[test]

@@ -107,6 +107,7 @@ pub struct Engine {
     /// Last erasure marker seen; a change means the caches may hold erased text.
     epoch: Mutex<Vec<u8>>,
     recorder: recorder::Recorder,
+    runs: RwLock<HashMap<Hash, Arc<crate::runs::Info>>>,
 }
 
 impl Engine {
@@ -121,7 +122,13 @@ impl Engine {
             heads: RwLock::new(HashMap::new()),
             epoch: Mutex::new(Vec::new()),
             recorder: recorder::Recorder::default(),
+            runs: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Decoded runs by hash; a run never changes, so entries never go stale.
+    pub(crate) fn run_cache(&self) -> &RwLock<HashMap<Hash, Arc<crate::runs::Info>>> {
+        &self.runs
     }
 
     /// Engine whose index lives at `index_root`, e.g. a scratch rebuild.

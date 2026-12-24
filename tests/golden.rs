@@ -131,6 +131,8 @@ fn golden_encodings() {
             tool: "t".into(),
             input: Some(h(24)),
             output: None,
+            error: None,
+            duration_ms: None,
         }],
         inputs: vec![h(25)],
         outputs: vec![h(26)],
@@ -147,6 +149,13 @@ fn golden_encodings() {
         parent_span: None,
         delegated_from: None,
         subject: Some("s".into()),
+        kind: None,
+        error: None,
+        usage: None,
+        duration_ms: None,
+        tools: None,
+        origin: None,
+        raw: None,
     };
     let proof = ChunkProof {
         schema_version: 2,

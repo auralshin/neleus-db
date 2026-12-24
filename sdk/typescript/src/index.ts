@@ -411,6 +411,26 @@ export class Client {
     return new Uint8Array(await res.arrayBuffer());
   }
 
+  // ---- run history ----
+
+  /** List runs, newest first. `filters` are the fields of `POST /v1/runs/list`. */
+  async runs(head: string, filters: Record<string, unknown> = {}): Promise<any> {
+    return this.json("POST", "/v1/runs/list", { head, ...filters });
+  }
+  async runStats(head: string, groupBy?: string, filters: Record<string, unknown> = {}): Promise<any> {
+    return this.json("POST", "/v1/runs/stats", { head, group_by: groupBy ?? null, ...filters });
+  }
+  /** One run with its content (`run`), or every run of a trace in order (`trace`). */
+  async runShow(head: string, which: { run?: string; trace?: string }): Promise<any> {
+    return this.json("POST", "/v1/runs/show", { head, ...which });
+  }
+  async runLabel(head: string, run: string, label: string): Promise<{ outcome: string; commit: string }> {
+    return this.json("POST", "/v1/runs/label", { head, run, label });
+  }
+  async lesson(head: string, text: string, runs: string[]): Promise<any> {
+    return this.json("POST", "/v1/runs/lesson", { head, text, runs });
+  }
+
   // ---- run capture ----
 
   /** Begin recording one model invocation. Call `.commit()` (or use `withRun`) to persist. */
@@ -428,6 +448,25 @@ export interface RunOptions {
   sdkVersion?: string;
   author?: string;
   message?: string;
+  traceId?: string;
+  subject?: string;
+}
+
+export interface ToolCall {
+  tool: string;
+  input?: unknown;
+  output?: unknown;
+  /** Short error class, e.g. "timeout". */
+  error?: string;
+  durationMs?: number;
+}
+
+export interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens?: number;
+  /** Millionths of a US dollar. */
+  costMicros?: number;
 }
 
 export class Run {
@@ -436,6 +475,9 @@ export class Run {
   private retrieved: string[] = [];
   private systemPrompt?: string;
   private promptText?: string;
+  private toolCalls: Record<string, unknown>[] = [];
+  private tokens?: Usage;
+  private failure?: string;
   private startedAt = Math.floor(Date.now() / 1000);
 
   constructor(private client: Client, private opts: RunOptions) {}
@@ -450,6 +492,25 @@ export class Run {
   }
   retrievedChunks(hashes: string[]): this {
     this.retrieved.push(...hashes);
+    return this;
+  }
+  toolCall(call: ToolCall): this {
+    this.toolCalls.push({
+      tool: call.tool,
+      input: call.input ?? null,
+      output: call.output ?? null,
+      error: call.error ?? null,
+      duration_ms: call.durationMs ?? null,
+    });
+    return this;
+  }
+  usage(usage: Usage): this {
+    this.tokens = usage;
+    return this;
+  }
+  /** Mark the call itself as failed with a short class, e.g. "rate_limit". */
+  error(kind: string): this {
+    this.failure = kind;
     return this;
   }
   async input(content: string): Promise<this> {
@@ -473,6 +534,18 @@ export class Run {
       inputs: this.inputs,
       outputs: this.outputs,
       retrieved_chunks: this.retrieved,
+      tool_calls: this.toolCalls,
+      usage: this.tokens
+        ? {
+            input_tokens: this.tokens.inputTokens,
+            output_tokens: this.tokens.outputTokens,
+            cached_tokens: this.tokens.cachedTokens ?? null,
+            cost_micros: this.tokens.costMicros ?? null,
+          }
+        : null,
+      error: this.failure ?? null,
+      trace_id: this.opts.traceId ?? null,
+      subject: this.opts.subject ?? null,
       agent_id: this.opts.agentId ?? null,
       sdk_version: this.opts.sdkVersion ?? null,
       started_at: this.startedAt,
@@ -484,14 +557,20 @@ export class Run {
   }
 }
 
-/** Run `fn` with a `Run`, then auto-commit unless `fn` threw. */
+/** Run `fn` with a `Run`, then commit. A throw is recorded as the run's error and rethrown. */
 export async function withRun(
   client: Client,
   opts: RunOptions,
   fn: (run: Run) => Promise<void>,
 ): Promise<{ manifest: string; commit: string | null }> {
   const run = client.run(opts);
-  await fn(run);
+  try {
+    await fn(run);
+  } catch (e) {
+    // The caller's error wins over a failed commit.
+    await run.error(e instanceof Error ? e.name : "error").commit().catch(() => {});
+    throw e;
+  }
   return run.commit();
 }
 

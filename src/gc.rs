@@ -33,7 +33,8 @@ use crate::db::Database;
 use crate::hash::Hash;
 use crate::lock::flock_exclusive;
 use crate::manifest::{
-    ChunkManifest, DocManifest, ManifestReferences, QueryManifest, RunManifest, SummaryManifest,
+    ChunkManifest, DatasetManifest, DocManifest, ManifestReferences, OutcomeManifest,
+    QueryManifest, RunManifest, SummaryManifest,
 };
 use crate::packstore;
 use crate::provenance::ProvenanceManifest;
@@ -214,6 +215,17 @@ fn mark_manifest(db: &Database, hash: Hash, reach: &mut HashSet<Hash>) -> Result
     // attests to outlives the record.
     if let Some(query) = exact_type::<QueryManifest>(&bytes) {
         for h in query.referenced_blobs() {
+            mark_manifest(db, h, reach)?;
+        }
+        matched = true;
+    }
+    // Labels and datasets name runs their head already holds.
+    if let Some(outcome) = exact_type::<OutcomeManifest>(&bytes) {
+        mark_manifest(db, outcome.run, reach)?;
+        matched = true;
+    }
+    if let Some(dataset) = exact_type::<DatasetManifest>(&bytes) {
+        for h in dataset.runs {
             mark_manifest(db, h, reach)?;
         }
         matched = true;
@@ -731,6 +743,13 @@ mod tests {
                 parent_span: None,
                 delegated_from: None,
                 subject: None,
+                kind: None,
+                error: None,
+                usage: None,
+                duration_ms: None,
+                tools: None,
+                origin: None,
+                raw: None,
             })
             .unwrap();
 

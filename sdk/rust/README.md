@@ -25,8 +25,10 @@ c.run("anthropic", "claude-sonnet-4-6").head("main").prompt(&question)
 
 Methods: `health`, `blob_put`, `blob_get`, `put_document`, `commit`, `search`,
 `prove`, `verify`, `session_append`, `session_list`, `checkpoint`,
-`export_bundle`, `run` (builder: `head`, `agent_id`, `prompt`,
-`system_prompt`, `retrieved_chunks`, `input`, `output`, `message`, `commit`).
+`export_bundle`, `run` (builder: `head`, `agent_id`, `trace_id`, `prompt`,
+`system_prompt`, `retrieved_chunks`, `tool_call`, `usage`, `error`, `input`,
+`output`, `message`, `commit`), `runs`, `run_stats`, `run_show`, `run_label`,
+`lesson`.
 
 Options, chained on the client: `with_server_key` (check each search
 receipt), `with_client_key` (sign each search), `with_verifier` (path to

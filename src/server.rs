@@ -368,6 +368,10 @@ struct Request {
     /// `/v1/pack` uses it; the route owns the file and unlinks it.
     body_path: Option<std::path::PathBuf>,
     principal: Option<Principal>,
+    content_type: Option<String>,
+    content_encoding: Option<String>,
+    /// `x-neleus-head`: the head for clients that cannot put one in the body.
+    head: Option<String>,
 }
 
 /// Unlinks a staged upload on every exit path. A `?` unwind mid-copy leaves
@@ -528,6 +532,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     let mut accepts_zstd = false;
     let mut host: Option<String> = None;
     let mut origin: Option<String> = None;
+    let (mut content_type, mut content_encoding, mut head_header) = (None, None, None);
     for line in lines {
         let Some((k, v)) = line.split_once(':') else {
             continue;
@@ -537,6 +542,9 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
             "host" => host = Some(v.to_string()),
             "origin" => origin = Some(v.to_string()),
             "content-length" => content_length = v.parse().unwrap_or(0),
+            "content-type" => content_type = Some(v.to_ascii_lowercase()),
+            "content-encoding" => content_encoding = Some(v.to_ascii_lowercase()),
+            "x-neleus-head" => head_header = Some(v.to_string()),
             "authorization" => {
                 bearer = v
                     .strip_prefix("Bearer ")
@@ -716,6 +724,9 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
         body,
         body_path: staged.as_ref().map(|s| s.0.clone()),
         principal,
+        content_type,
+        content_encoding,
+        head: head_header,
     };
     let routed = route(state, &request);
     // Reclaim before the response is written rather than at end of scope.
@@ -1018,6 +1029,44 @@ fn filter_from(v: &Value) -> Result<SearchFilter> {
     }
 }
 
+/// A read of the run history. Not a search of the corpus, so it leaves no
+/// retrieval record.
+fn runs_read(
+    req: &Request,
+    engine: &Engine,
+    read: fn(&Engine, &str, &Value) -> Result<Value>,
+) -> Result<Response> {
+    require(req, Role::Reader)?;
+    let v = parse_json(&req.body)?;
+    let head = scope_head(req, str_field(&v, "head")?)?;
+    Ok(Response::Json(200, read(engine, head, &v)?))
+}
+
+fn runs_write(
+    state: &ServerState,
+    req: &Request,
+    write: impl FnOnce(&str, Option<&str>, &Value) -> Result<Value>,
+) -> Result<Response> {
+    require(req, Role::Writer)?;
+    let v = parse_json(&req.body)?;
+    let head = scope_head(req, str_field(&v, "head")?)?;
+    let _w = state.write_guard();
+    crate::policy::enforce_write(
+        state.engine.db(),
+        &crate::policy::WriteContext {
+            op: "runs",
+            head,
+            principal: req.principal.as_ref().map(|p| p.key_id.as_str()),
+            // A label or a dataset is not a run to ask provenance of.
+            has_provenance: true,
+        },
+    )?;
+    Ok(Response::Json(
+        200,
+        write(head, principal_id(req).as_deref(), &v)?,
+    ))
+}
+
 fn route(state: &ServerState, req: &Request) -> Result<Response> {
     // A CLI erasure must reach this process before it reads anything.
     state.engine.sync_erasure()?;
@@ -1260,133 +1309,131 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
             require(req, Role::Writer)?;
             let v = parse_json(&req.body)?;
             let head = scope_head(req, str_field(&v, "head")?)?;
-            let model = str_field(&v, "model")?;
             let now = crate::clock::now_unix()?;
-
-            let hashes = |key: &str| -> Result<Vec<Hash>> {
-                match v.get(key) {
-                    None | Some(Value::Null) => Ok(vec![]),
-                    Some(Value::Array(items)) => items
-                        .iter()
-                        .map(|i| {
-                            i.as_str()
-                                .ok_or_else(|| anyhow!("bad request: {key} entry not a string"))?
-                                .parse::<Hash>()
-                                .map_err(|e| anyhow!("bad request: invalid hash in {key}: {e}"))
-                        })
-                        .collect(),
-                    Some(_) => Err(anyhow!("bad request: {key} must be an array")),
-                }
-            };
-
             let _w = state.write_guard();
-            let has_provenance = v.get("provider").and_then(Value::as_str).is_some()
-                || v.get("inputs")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty())
-                || v.get("retrieved_chunks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty());
             crate::policy::enforce_write(
                 db,
                 &crate::policy::WriteContext {
                     op: "runs",
                     head,
                     principal: req.principal.as_ref().map(|p| p.key_id.as_str()),
-                    has_provenance,
+                    has_provenance: crate::runs::has_provenance(&v),
                 },
             )?;
-            let blobs = db.blob_store.for_head(head);
-            let prompt = blobs.put(
-                v.get("prompt")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .as_bytes(),
-            )?;
-            let system_prompt = match v.get("system_prompt").and_then(Value::as_str) {
-                Some(sp) => Some(blobs.put(sp.as_bytes())?),
-                None => None,
-            };
-            let model_parameters = match v.get("model_parameters") {
-                None | Some(Value::Null) => None,
-                Some(params) => {
-                    // Sorted-keys JSON: identical parameter sets dedup.
-                    let canonical: std::collections::BTreeMap<String, Value> =
-                        serde_json::from_value(params.clone())
-                            .map_err(|e| anyhow!("bad request: model_parameters: {e}"))?;
-                    Some(blobs.put(serde_json::to_string(&canonical)?.as_bytes())?)
-                }
-            };
-
-            let manifest = crate::manifest::RunManifest {
-                schema_version: crate::manifest::MANIFEST_SCHEMA_VERSION,
-                model: model.to_string(),
-                prompt,
-                tool_calls: vec![],
-                inputs: hashes("inputs")?,
-                outputs: hashes("outputs")?,
-                started_at: v.get("started_at").and_then(Value::as_u64).unwrap_or(now),
-                ended_at: v.get("ended_at").and_then(Value::as_u64).unwrap_or(now),
-                provider: v
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                system_prompt,
-                model_parameters,
-                retrieved_chunks: hashes("retrieved_chunks")?,
-                retrievals: {
-                    let records = hashes("retrievals")?;
-                    crate::audit::check_retrievals(db, head, &records)
-                        .map_err(|e| anyhow!("bad request: {e}"))?;
-                    records
-                },
-                sdk_version: v
-                    .get("sdk_version")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                agent_id: v
-                    .get("agent_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                trace_id: v
-                    .get("trace_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                parent_span: match v.get("parent_span").and_then(Value::as_str) {
-                    Some(s) => Some(
-                        s.parse::<Hash>()
-                            .map_err(|e| anyhow!("bad request: invalid parent_span: {e}"))?,
-                    ),
-                    None => None,
-                },
-                delegated_from: v
-                    .get("delegated_from")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                subject: v.get("subject").and_then(Value::as_str).map(str::to_string),
-            };
-            let manifest_hash = db.manifest_store.put_manifest(&manifest)?;
-
-            let commit = if v.get("commit").and_then(Value::as_bool).unwrap_or(true) {
+            let run = crate::runs::build(db, head, &v, now)?;
+            let (manifest, commit) = if v.get("commit").and_then(Value::as_bool).unwrap_or(true) {
                 let author = principal_id(req).unwrap_or_else(|| "server".into());
-                let message = v
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("{model} run"));
-                Some(
-                    engine
-                        .commit(head, &author, &message, vec![manifest_hash])?
-                        .to_string(),
-                )
+                let message = match v.get("message").and_then(Value::as_str) {
+                    Some(m) => m.to_string(),
+                    None => format!("{} run", run.model),
+                };
+                let (hashes, commit) =
+                    crate::runs::record(engine, head, &author, &message, &[run], false)?;
+                (hashes[0], commit)
             } else {
-                None
+                (db.manifest_store.put_manifest(&run)?, None)
             };
             Ok(Response::Json(
                 200,
-                json!({"manifest": manifest_hash.to_string(), "commit": commit}),
+                json!({"manifest": manifest.to_string(), "commit": commit.map(|c| c.to_string())}),
             ))
         }
+
+        // OTLP/HTTP in its JSON encoding. Spans in the OpenTelemetry GenAI or
+        // OpenInference dialect become runs; a batch is one commit.
+        ("POST", "/v1/traces") => {
+            require(req, Role::Writer)?;
+            let json = req
+                .content_type
+                .as_deref()
+                .is_some_and(|t| t.starts_with("application/json"));
+            if !json || req.content_encoding.is_some() {
+                return Ok(Response::Json(
+                    415,
+                    json!({"error": "send OTLP as uncompressed JSON: protocol http/json, compression none"}),
+                ));
+            }
+            let head = scope_head(req, req.head.as_deref().unwrap_or("main"))?;
+            let v = parse_json(&req.body)?;
+            let _w = state.write_guard();
+            let spans = crate::ingest::from_otlp(db, head, &v, crate::clock::now_unix()?);
+            crate::policy::enforce_write(
+                db,
+                &crate::policy::WriteContext {
+                    op: "runs",
+                    head,
+                    principal: req.principal.as_ref().map(|p| p.key_id.as_str()),
+                    has_provenance: spans.has_provenance,
+                },
+            )?;
+            let author = principal_id(req).unwrap_or_else(|| "server".into());
+            crate::runs::record(engine, head, &author, "otlp spans", &spans.runs, true)?;
+            Ok(Response::Json(
+                200,
+                match spans.rejected {
+                    0 => json!({}),
+                    n => json!({"partialSuccess": {
+                        "rejectedSpans": n.to_string(),
+                        "errorMessage": spans.error,
+                    }}),
+                },
+            ))
+        }
+
+        ("POST", "/v1/runs/list") => runs_read(req, engine, crate::runs::list),
+        ("POST", "/v1/runs/show") => runs_read(req, engine, crate::runs::show),
+        ("POST", "/v1/runs/stats") => runs_read(req, engine, crate::runs::stats),
+        ("POST", "/v1/runs/diff") => runs_read(req, engine, crate::runs::diff),
+        ("POST", "/v1/runs/fixture") => runs_read(req, engine, crate::runs::fixture),
+        ("POST", "/v1/runs/datasets") => runs_read(req, engine, crate::runs::datasets),
+        ("POST", "/v1/runs/export") => {
+            require(req, Role::Reader)?;
+            let v = parse_json(&req.body)?;
+            let head = scope_head(req, str_field(&v, "head")?)?;
+            Ok(Response::Bytes(
+                "application/x-ndjson",
+                crate::runs::export(engine, head, &v)?,
+            ))
+        }
+        ("POST", "/v1/runs/report") => {
+            require(req, Role::Reader)?;
+            let v = parse_json(&req.body)?;
+            let head = scope_head(req, str_field(&v, "head")?)?;
+            let no_content = v
+                .get("no_content")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let withhold = match v.get("withhold") {
+                None | Some(Value::Null) => vec![],
+                Some(w) => serde_json::from_value::<Vec<Hash>>(w.clone())
+                    .map_err(|e| anyhow!("bad request: withhold: {e}"))?,
+            };
+            let report =
+                crate::report::build(db, head, str_field(&v, "trace")?, no_content, &withhold)?;
+            Ok(Response::Bytes(
+                "text/html; charset=utf-8",
+                crate::report::html(&report)?.into_bytes(),
+            ))
+        }
+        ("POST", "/v1/runs/lesson") => {
+            require(req, Role::Writer)?;
+            let v = parse_json(&req.body)?;
+            let head = scope_head(req, str_field(&v, "head")?)?;
+            let _w = state.write_guard();
+            gate_write(db, req, "documents", head)?;
+            let author = principal_id(req).unwrap_or_else(|| "server".into());
+            let tenant = req.principal.as_ref().and_then(|p| p.tenant.as_deref());
+            Ok(Response::Json(
+                200,
+                crate::runs::lesson(engine, head, &author, tenant, &v)?,
+            ))
+        }
+        ("POST", "/v1/runs/label") => runs_write(state, req, |head, by, v| {
+            crate::runs::label(engine, head, by, v)
+        }),
+        ("POST", "/v1/runs/dataset") => runs_write(state, req, |head, by, v| {
+            crate::runs::dataset_create(engine, head, by.unwrap_or("server"), v)
+        }),
 
         ("POST", "/v1/commits") => {
             require(req, Role::Writer)?;
@@ -3056,6 +3103,121 @@ mod tests {
             Some(br#"{"head":"main","model":"gpt-4","parent_span":"not-a-hash"}"#),
         );
         assert!(bad.is_err(), "invalid parent_span must be rejected");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn run_history_is_read_only_through_the_callers_head() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let acme = add_key(&root, "acme-key", Role::Writer, Some("acme")).unwrap();
+        let other = add_key(&root, "other-key", Role::Writer, Some("other")).unwrap();
+        let handle = start(
+            Engine::open(&root).unwrap(),
+            ServerConfig {
+                addr: "127.0.0.1:0".into(),
+                allow_remote: false,
+                no_auth: false,
+                cors_origin: None,
+                bootstrap: false,
+                audit_signing_key: None,
+            },
+        )
+        .unwrap();
+        let url = format!("http://{}", handle.addr);
+
+        let made = post_json(
+            &url,
+            "/v1/runs",
+            Some(&acme),
+            serde_json::json!({
+                "head": "acme/agent", "model": "m", "prompt": "p", "trace_id": "t9",
+                "tool_calls": [{"tool": "crm", "input": {"id": 7}, "error": "timeout"}],
+                "usage": {"input_tokens": 9, "output_tokens": 1},
+            }),
+        );
+        let run = made["manifest"].as_str().unwrap();
+        let listed = post_json(
+            &url,
+            "/v1/runs/list",
+            Some(&acme),
+            serde_json::json!({"head": "acme/agent", "status": "error"}),
+        );
+        assert_eq!(listed["runs"][0]["run"], run);
+        assert_eq!(listed["runs"][0]["tool_calls"][0]["error"], "timeout");
+        assert_eq!(listed["covered"]["commit"], made["commit"]);
+
+        let body = serde_json::json!({"head": "acme/agent", "trace": "t9"}).to_string();
+        let page = http_request(
+            &url,
+            "POST",
+            "/v1/runs/report",
+            Some(&acme),
+            &[],
+            Some(body.as_bytes()),
+        )
+        .unwrap();
+        let report = crate::report::parse(std::str::from_utf8(&page).unwrap()).unwrap();
+        assert_eq!(crate::report::verify(&report, None).unwrap().runs, 1);
+
+        // An OTLP exporter posts spans with the same key; the head rides a header.
+        let span = serde_json::json!({"resourceSpans": [{"scopeSpans": [{"spans": [{
+            "traceId": "0A", "startTimeUnixNano": "5000000000", "endTimeUnixNano": "6000000000",
+            "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+                {"key": "gen_ai.provider.name", "value": {"stringValue": "openai"}},
+                {"key": "gen_ai.request.model", "value": {"stringValue": "gpt-x"}},
+            ],
+        }]}]}]})
+        .to_string();
+        let otlp = |headers: &[(&str, &str)]| {
+            http_request(
+                &url,
+                "POST",
+                "/v1/traces",
+                Some(&acme),
+                headers,
+                Some(span.as_bytes()),
+            )
+        };
+        let json = ("content-type", "application/json");
+        assert!(otlp(&[("content-type", "application/x-protobuf")]).is_err());
+        assert!(otlp(&[json]).is_err(), "a tenant key may not write to main");
+        assert_eq!(
+            otlp(&[json, ("x-neleus-head", "acme/agent")]).unwrap(),
+            b"{}"
+        );
+        let traced = post_json(
+            &url,
+            "/v1/runs/list",
+            Some(&acme),
+            serde_json::json!({"head": "acme/agent", "trace": "0a"}),
+        );
+        assert_eq!(traced["runs"][0]["model"], "gpt-x");
+        assert!(traced["runs"][0]["recorded_at"].is_u64());
+
+        // Another tenant can name neither the head nor, from its own head, the run.
+        post_json(
+            &url,
+            "/v1/runs",
+            Some(&other),
+            serde_json::json!({"head": "other/agent", "model": "m"}),
+        );
+        for body in [
+            serde_json::json!({"head": "acme/agent"}),
+            serde_json::json!({"head": "other/agent", "run": run}),
+        ] {
+            let refused = http_request(
+                &url,
+                "POST",
+                "/v1/runs/show",
+                Some(&other),
+                &[],
+                Some(body.to_string().as_bytes()),
+            );
+            assert!(refused.is_err(), "{body}");
+        }
         handle.shutdown();
     }
 

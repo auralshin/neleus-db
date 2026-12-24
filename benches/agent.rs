@@ -97,6 +97,13 @@ fn q10_agent_turn(c: &mut Criterion) {
             parent_span: None,
             delegated_from: None,
             subject: None,
+            kind: None,
+            error: None,
+            usage: None,
+            duration_ms: None,
+            tools: None,
+            origin: None,
+            raw: None,
         };
         let m = engine.db().manifest_store.put_manifest(&run).unwrap();
         engine.commit("main", "agent", "turn", vec![m]).unwrap();

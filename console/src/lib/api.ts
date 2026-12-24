@@ -38,6 +38,39 @@ export interface ComplianceSummary {
   retention_min_secs: number | null;
 }
 
+export interface RunText {
+  hash: string;
+  text: string | null;
+}
+
+interface RunBase {
+  run: string;
+  recorded_at: number;
+  model: string;
+  kind: string | null;
+  agent_id: string | null;
+  trace_id: string | null;
+  error: string | null;
+  usage: { input_tokens: number; output_tokens: number } | null;
+  flags: string[];
+  labels: string[];
+}
+
+export interface RunRow extends RunBase {
+  tool_calls: { tool: string; error: string | null }[];
+}
+
+export interface RunDetail extends RunBase {
+  prompt: RunText;
+  outputs: RunText[];
+  tool_calls: { tool: string; input: RunText | null; output: RunText | null; error: string | null }[];
+}
+
+export interface RunsCovered {
+  commit: string | null;
+  runs_at_commit: number;
+}
+
 export interface AuditRecord {
   manifest: string;
   queried_commit: string;
@@ -208,6 +241,18 @@ export class Conn {
       head,
       ...range(from, to),
     });
+  }
+  runs(head: string, filters: Record<string, string>) {
+    return this.json<{ runs: RunRow[]; matched: number; covered: RunsCovered }>("POST", "/v1/runs/list", {
+      head,
+      ...filters,
+    });
+  }
+  trace(head: string, trace: string) {
+    return this.json<{ runs: RunDetail[] }>("POST", "/v1/runs/show", { head, trace });
+  }
+  traceReport(head: string, trace: string) {
+    return this.blob("POST", "/v1/runs/report", { head, trace });
   }
   exportBundle(head: string, from?: number, to?: number) {
     return this.blob("POST", "/v1/audit/export", { head, ...range(from, to) });
