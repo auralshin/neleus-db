@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "neleus-db HTTP API",
-    "version": "0.6.1",
+    "version": "0.7.0",
     "description": "Routes of `neleus-db serve`. `x-role` is the lowest role allowed (reader < writer < admin); `x-untenanted` routes refuse tenant-scoped keys. Kept in step with the server by a test."
   },
   "servers": [
