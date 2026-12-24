@@ -2458,10 +2458,10 @@ fn hook_record(db_path: &std::path::Path, head: &str) -> Result<()> {
     let engine = neleus_db::Engine::open(db_path)?;
     let db = engine.db();
     let now = neleus_db::clock::now_unix()?;
-    let Some(run) = neleus_db::ingest::from_hook(db, head, &event, now)? else {
+    let gate = || enforce_cli_write(db, "runs", head, true);
+    let Some(run) = neleus_db::ingest::from_hook(db, head, &event, now, gate)? else {
         return Ok(());
     };
-    enforce_cli_write(db, "runs", head, true)?;
     neleus_db::runs::record(&engine, head, "hook", "claude-code hook", &[run], true)?;
     Ok(())
 }
@@ -2486,6 +2486,12 @@ fn hook_install(db_path: &std::path::Path, head: &str, settings: &std::path::Pat
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(e) => return Err(e.into()),
     };
+    if !root.is_object() || !(root["hooks"].is_null() || root["hooks"].is_object()) {
+        return Err(anyhow!(
+            "{} does not hold a settings object with a 'hooks' object",
+            settings.display()
+        ));
+    }
     let mut added = 0;
     for event in HOOK_EVENTS {
         let groups = &mut root["hooks"][event];
@@ -2504,10 +2510,21 @@ fn hook_install(db_path: &std::path::Path, head: &str, settings: &std::path::Pat
         ]}));
         added += 1;
     }
-    if let Some(dir) = settings.parent() {
-        fs::create_dir_all(dir)?;
+    if added > 0 {
+        if let Some(dir) = settings.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        // Whole or not at all: a cut-off settings file would break the agent.
+        let target = fs::canonicalize(settings).unwrap_or_else(|_| settings.to_path_buf());
+        let tmp = target.with_extension("neleus-tmp");
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all((serde_json::to_string_pretty(&root)? + "\n").as_bytes())?;
+        file.sync_all()?;
+        if let Ok(meta) = fs::metadata(&target) {
+            fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        fs::rename(&tmp, &target)?;
     }
-    fs::write(settings, serde_json::to_string_pretty(&root)? + "\n")?;
     println!("{added} hooks added to {}", settings.display());
     Ok(())
 }
@@ -2519,6 +2536,9 @@ fn where_json(filters: &[String]) -> Result<serde_json::Value> {
         let (k, v) = f
             .split_once('=')
             .ok_or_else(|| anyhow!("--where takes key=value, got '{f}'"))?;
+        if !neleus_db::runs::QUERY_KEYS.contains(&k) {
+            return Err(anyhow!("--where does not know '{k}'"));
+        }
         let numeric = ["from", "to", "limit", "after", "bucket", "expect_every"].contains(&k);
         let value = match v.parse::<u64>() {
             Ok(n) if numeric => serde_json::json!(n),

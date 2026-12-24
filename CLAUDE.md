@@ -75,6 +75,10 @@ verification detects, including seeded tamper-injection trials.
 - Run reads take content only from blobs salted for the head's namespace
   (`runs::own`), and refuse a run whose own blobs belong to another.
 - Derived run flags are computed on read, never stored in the hashed record.
+- A commit is two ref writes (state ref, then head ref) and holds
+  `meta/commit.lock` across both; a staged state write that lands inside it
+  is built on, not refused. Garbage collection and erasure also read the
+  manifests a head's state indexes, for a commit that died between the two.
 - Unit tests skip fsync (`cfg!(test)` in `atomic.rs`); the lib suite runs in
   about 20 s.
 

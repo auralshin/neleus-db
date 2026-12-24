@@ -89,7 +89,7 @@ context = "\n\n".join(db.get_blob(h["chunk"]).decode() for h in hits)
 
 db.checkpoint("main")
 proof = db.prove(hits[0]["commit"], hits[0]["chunk"])
-assert db.verify_proof(proof)["valid"]
+assert db.verify_proof(proof, hits[0]["commit"], hits[0]["chunk"])["valid"]
 db.audit_export("main", "main.nelaudit")         # unsigned, full history
 ```
 
@@ -117,7 +117,7 @@ with neleus.run(url="neleus://nlk_…@127.0.0.1:7117", provider="anthropic",
     run.prompt(question)
     run.retrieved_chunks([h["chunk"] for h in res["hits"]])
     run.output(call_model(question))
-# commits on clean exit; run.abort() or an exception skips the commit
+# commits on clean exit; an exception is saved as the run's error; run.abort() skips the commit
 ```
 
 Over HTTP, `neleus.run` also takes `trace_id`, `parent_span` (the parent run's

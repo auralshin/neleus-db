@@ -86,9 +86,9 @@ optional).
 
 ### Run history
 
-Explained in [runs.md](runs.md). Every body takes `head`; reads also take
-`commit` to answer as of a past commit. Reads are not searches and leave no
-retrieval record.
+Explained in [runs.md](runs.md). Every body takes `head`; `list`, `show`,
+`stats`, `export` and `datasets` also take `commit` to answer as of a past
+commit. Reads are not searches and leave no retrieval record.
 
 - `POST /v1/runs/list` (reader): filters, `limit?`, `after?`, `order?` -> `{ head, covered, matched, more, runs[] }`
 - `POST /v1/runs/show` (reader): `{ run }` or `{ trace }` -> the run, or `{ trace, covered, runs[] }`, with content
@@ -101,11 +101,11 @@ retrieval record.
 - `POST /v1/runs/label` (writer): `{ run, label }` -> `{ outcome, commit }`
 - `POST /v1/runs/dataset` (writer): `{ name }` plus filters -> `{ dataset, name, runs, commit }`
 - `POST /v1/runs/lesson` (writer): `{ text, runs[] }` -> `{ manifest, commit, subject }`
-- `POST /v1/traces` (writer): OTLP/HTTP traces as JSON; head from the `x-neleus-head` header (default `main`) -> `{}` or `{ partialSuccess }`
+- `POST /v1/traces` (writer): OTLP/HTTP traces as JSON, up to 1024 AI spans; head from the `x-neleus-head` header (default `main`) -> `{}` or `{ partialSuccess }`
 
 ### Blobs
 
-- `POST /v1/blobs` (writer): raw bytes -> `{ hash }`
+- `POST /v1/blobs` (writer): raw bytes -> `{ hash }`. A key with no tenant names the head the content is for in `x-neleus-head` (default `main`); a run shows only content stored for its own head's prefix
 - `GET /v1/blobs/<hash>` (reader, untenanted): raw bytes
 
 Tenant-key uploads are salted in the tenant namespace.

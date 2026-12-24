@@ -27,7 +27,9 @@ Violations go to a hash-chained event log and can trigger a webhook.
 - `heads`: exact names, `prefix*`, or `*`/omitted for all. Global rules ignore
   it.
 - `mode`: `enforce` rejects the write (HTTP 403, code `policy_violation`);
-  `monitor` allows it and logs the violation.
+  `monitor` allows it and logs the violation. A pull or pack upload that a
+  policy refuses is not logged on the receiving side, whose event log follows
+  the sender's.
 - `severity`: `required` (default) or `recommended`. Informational only.
 - `enabled`: default `true`.
 

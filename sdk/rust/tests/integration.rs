@@ -216,7 +216,7 @@ fn run_capture_records_a_manifest() {
 
     let out = c
         .run("anthropic", "claude-sonnet-4-6")
-        .head("main")
+        .head("acme/agent")
         .agent_id("reviewer-v1")
         .prompt("does this policy allow X?")
         .output(b"yes, under section 4")
@@ -225,6 +225,10 @@ fn run_capture_records_a_manifest() {
         .unwrap();
     assert!(out["manifest"].is_string());
     assert!(out["commit"].is_string());
+    let shown = c
+        .run_show("acme/agent", serde_json::json!({"run": out["manifest"]}))
+        .unwrap();
+    assert_eq!(shown["outputs"][0]["text"], "yes, under section 4");
 }
 
 #[test]

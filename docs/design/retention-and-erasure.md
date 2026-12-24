@@ -75,7 +75,9 @@ bytes; it still verifies the commit-to-manifest path, and a proof that sets
 - Session memory, state values, summary manifests, and content reachable only
   through a merge's second parent are not scanned.
 - It does not check `retention_min_secs`, retention policies, or legal holds.
-- It does not reach replicas, backups, packs, or proofs already exported. Erase
-  on every replica; pulling from one that still has the blobs restores them.
+- It does not reach backups, packs, or proofs already exported. A replica
+  carries out the erasures it pulls, and a pull that was cut short finishes
+  them on the next pull; pulling from a peer that still has the blobs
+  restores them.
 - Scheduled retention (a per-scope TTL sweep with floors and legal holds) is
   designed but not built.

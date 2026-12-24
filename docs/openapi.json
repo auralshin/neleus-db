@@ -126,6 +126,17 @@
           "blobs"
         ],
         "x-role": "writer",
+        "parameters": [
+          {
+            "name": "x-neleus-head",
+            "in": "header",
+            "required": false,
+            "description": "For a key with no tenant: the head the content is for (default `main`). A run shows only content stored for its own head's prefix.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {

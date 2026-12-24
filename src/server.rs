@@ -4,8 +4,8 @@
 //! Security invariants:
 //! - auth required unless `--no-auth` (loopback-only)
 //! - non-loopback bind requires `allow_remote` + configured keys
-//! - tenant keys: heads under `<tenant>/` only, forced tenant filter,
-//!   no access to blobs/pack/refs endpoints
+//! - tenant keys: heads under `<tenant>/` only, forced tenant filter, blob
+//!   upload into their own namespace only, no blob read/pack/refs endpoints
 //! - single writer mutex; readers run concurrently on commit snapshots
 //! - bounds: headers 64 KiB, JSON 8 MiB, pack 4 GiB, top_k 1000, query 64 KiB,
 //!   conns 256
@@ -101,6 +101,8 @@ struct ServerState {
     auth_root: Option<std::path::PathBuf>,
     /// Loopback-only admin token (see [`ServerConfig::bootstrap`]).
     bootstrap_token: Option<String>,
+    /// Set by the first request that finds an API key.
+    bootstrap_dead: AtomicBool,
     /// Signs audit bundles exported over HTTP, when configured.
     audit_signer: Option<crate::signing::MlDsaSigner>,
     write_lock: Mutex<()>,
@@ -110,6 +112,15 @@ impl ServerState {
     /// A panic while holding the lock poisons it; the guarded data is `()`.
     fn write_guard(&self) -> std::sync::MutexGuard<'_, ()> {
         self.write_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the bootstrap token still works. It dies with the first key
+    /// and stays dead if the keys are later removed.
+    fn bootstrap_live(&self, keyless: bool) -> bool {
+        if !keyless {
+            self.bootstrap_dead.store(true, Ordering::SeqCst);
+        }
+        keyless && !self.bootstrap_dead.load(Ordering::SeqCst)
     }
 }
 
@@ -182,6 +193,7 @@ pub fn start(mut engine: Engine, config: ServerConfig) -> Result<ServerHandle> {
         cors_origin: config.cors_origin.clone(),
         auth_root,
         bootstrap_token: bootstrap_token.clone(),
+        bootstrap_dead: AtomicBool::new(false),
         audit_signer,
         write_lock: Mutex::new(()),
     });
@@ -497,6 +509,42 @@ fn bearer_matches(bearer: Option<&str>, expected: &str) -> bool {
         == 0
 }
 
+/// A `Transfer-Encoding: chunked` body into `body`; `false` once it would
+/// pass `cap`.
+fn read_chunked<R: BufRead>(
+    reader: &mut R,
+    body: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<bool> {
+    let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        reader.by_ref().take(64).read_line(&mut line)?;
+        let size = line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size, 16).map_err(|_| bad())?;
+        if size == 0 {
+            // Trailers, if any, end at a blank line.
+            for _ in 0..64 {
+                line.clear();
+                let n = reader.by_ref().take(1024).read_line(&mut line)?;
+                if n == 0 || line.trim().is_empty() {
+                    return Ok(true);
+                }
+            }
+            return Err(bad());
+        }
+        if size > cap - body.len() {
+            return Ok(false);
+        }
+        if reader.by_ref().take(size as u64).read_to_end(body)? != size {
+            return Err(bad());
+        }
+        let mut end = [0u8; 2];
+        reader.read_exact(&mut end)?;
+    }
+}
+
 fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     // Short timeout while reading headers: the 600s body timeout is per read
     // call and resets on every byte, so a client dribbling one byte at a time
@@ -528,6 +576,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     let path = parts.next().unwrap_or_default().to_string();
 
     let mut content_length = 0usize;
+    let mut chunked = false;
     let mut bearer: Option<String> = None;
     let mut accepts_zstd = false;
     let mut host: Option<String> = None;
@@ -542,6 +591,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
             "host" => host = Some(v.to_string()),
             "origin" => origin = Some(v.to_string()),
             "content-length" => content_length = v.parse().unwrap_or(0),
+            "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
             "content-type" => content_type = Some(v.to_ascii_lowercase()),
             "content-encoding" => content_encoding = Some(v.to_ascii_lowercase()),
             "x-neleus-head" => head_header = Some(v.to_string()),
@@ -603,7 +653,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
                 .is_some_and(|root| AuthRegistry::load(root).is_ok_and(|r| r.is_empty()))
         };
         let bootstrap = match state.bootstrap_token.as_deref() {
-            Some(token) if local_origin && keyless() => Some(token),
+            Some(token) if local_origin && state.bootstrap_live(keyless()) => Some(token),
             _ => None,
         };
         if let Some(res) = serve_console(&path, bootstrap, accepts_zstd) {
@@ -642,13 +692,12 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
         None => None,
         Some(root) => {
             let registry = AuthRegistry::load(root)?;
+            let bootstrap_live = state.bootstrap_live(registry.is_empty());
             match bearer.as_deref().and_then(|t| registry.authenticate(t)) {
                 Some(p) => Some(p),
                 None => match (&state.bootstrap_token, local_origin) {
                     // Dead once a key exists: keys can be added while we run.
-                    (Some(bt), true)
-                        if registry.is_empty() && bearer_matches(bearer.as_deref(), bt) =>
-                    {
+                    (Some(bt), true) if bootstrap_live && bearer_matches(bearer.as_deref(), bt) => {
                         Some(Principal {
                             key_id: "bootstrap".into(),
                             role: Role::Admin,
@@ -704,6 +753,12 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
         f.sync_all()?;
         drop(f);
         written != content_length as u64
+    } else if chunked {
+        match read_chunked(&mut reader, &mut body, body_cap) {
+            Ok(true) => false,
+            Ok(false) => return respond(&stream, 413, &err_json(413, "request body too large")),
+            Err(_) => return respond(&stream, 400, &err_json(400, "malformed chunked body")),
+        }
     } else {
         (&mut reader)
             .take(content_length as u64)
@@ -762,7 +817,7 @@ fn classify_error(e: &anyhow::Error) -> (u16, String) {
     } else if msg.contains("not found") || msg.contains("missing") || msg.contains("has no commits")
     {
         404
-    } else if msg.contains("invalid") {
+    } else if msg.contains("invalid") || msg.contains("reference name") {
         400
     } else {
         500
@@ -847,7 +902,7 @@ fn respond_cors(
         content_type,
         body,
         &format!(
-            "access-control-allow-origin: {origin}\r\naccess-control-allow-headers: authorization, content-type\r\naccess-control-allow-methods: GET, POST, OPTIONS\r\n"
+            "access-control-allow-origin: {origin}\r\naccess-control-allow-headers: authorization, content-type, x-neleus-head\r\naccess-control-allow-methods: GET, POST, OPTIONS\r\n"
         ),
     )
 }
@@ -1109,9 +1164,12 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
             // retention) apply regardless of the selector.
             gate_write(db, req, "blobs", "")?;
             // Salt a tenant's blobs in its own namespace, as its heads are.
-            let hash = match req.principal.as_ref().and_then(|p| p.tenant.as_deref()) {
-                Some(t) => db.blob_store.for_head(&format!("{t}/")).put(&req.body)?,
-                None => db.blob_store.put(&req.body)?,
+            // Any other key names the head the content is for.
+            let tenant = req.principal.as_ref().and_then(|p| p.tenant.as_deref());
+            let hash = match (tenant, req.head.as_deref()) {
+                (Some(t), _) => db.blob_store.for_head(&format!("{t}/")).put(&req.body)?,
+                (None, Some(head)) => db.blob_store.for_head(head).put(&req.body)?,
+                (None, None) => db.blob_store.put(&req.body)?,
             };
             Ok(Response::Json(200, json!({"hash": hash.to_string()})))
         }
@@ -1356,16 +1414,18 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
             let head = scope_head(req, req.head.as_deref().unwrap_or("main"))?;
             let v = parse_json(&req.body)?;
             let _w = state.write_guard();
-            let spans = crate::ingest::from_otlp(db, head, &v, crate::clock::now_unix()?);
-            crate::policy::enforce_write(
-                db,
-                &crate::policy::WriteContext {
-                    op: "runs",
-                    head,
-                    principal: req.principal.as_ref().map(|p| p.key_id.as_str()),
-                    has_provenance: spans.has_provenance,
-                },
-            )?;
+            let now = crate::clock::now_unix()?;
+            let spans = crate::ingest::from_otlp(db, head, &v, now, |has_provenance| {
+                crate::policy::enforce_write(
+                    db,
+                    &crate::policy::WriteContext {
+                        op: "runs",
+                        head,
+                        principal: req.principal.as_ref().map(|p| p.key_id.as_str()),
+                        has_provenance,
+                    },
+                )
+            })?;
             let author = principal_id(req).unwrap_or_else(|| "server".into());
             crate::runs::record(engine, head, &author, "otlp spans", &spans.runs, true)?;
             Ok(Response::Json(
@@ -3020,10 +3080,41 @@ mod tests {
             let html = http_request(&url, "GET", "/", None, &[], None).unwrap();
             assert!(!String::from_utf8_lossy(&html).contains(&token));
         }
+        // Removing the last key does not bring the token back.
+        crate::auth::remove_key(&root, "k").unwrap();
+        assert!(http_request(&url, "GET", "/v1/refs", Some(&token), &[], None).is_err());
         handle.shutdown();
 
+        add_key(&root, "k", Role::Admin, None).unwrap();
         let handle = start(Engine::open(&root).unwrap(), config()).unwrap();
         assert!(handle.bootstrap_token.is_none());
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_chunked_body_is_read() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, _, token) = start_server(&tmp, false);
+        let send = |chunks: &str| {
+            let mut s = TcpStream::connect(handle.addr).unwrap();
+            let head = format!(
+                "POST /v1/runs/list HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+                 Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+                handle.addr,
+                token.as_deref().unwrap()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(chunks.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let ok = send("8\r\n{\"head\":\r\n7;x=1\r\n\"main\"}\r\n0\r\n\r\n");
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(ok.contains("\"runs\":[]"), "{ok}");
+        assert!(send("zz\r\n").starts_with("HTTP/1.1 400"));
+        let huge = format!("{:x}\r\n", MAX_JSON_BODY + 1);
+        assert!(send(&huge).starts_with("HTTP/1.1 413"));
         handle.shutdown();
     }
 
@@ -3279,6 +3370,38 @@ mod tests {
         );
         let list = http_request(&url, "GET", "/v1/erasure", t, &[], None).unwrap();
         assert!(String::from_utf8_lossy(&list).contains("alice"));
+        handle.shutdown();
+    }
+
+    #[test]
+    fn an_untenanted_key_stores_content_for_the_named_head() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, url, token) = start_server(&tmp, false);
+        let t = token.as_deref();
+        let upload = |headers: &[(&str, &str)]| {
+            let raw = http_request(&url, "POST", "/v1/blobs", t, headers, Some(b"the answer"));
+            let v: Value = serde_json::from_slice(&raw.unwrap()).unwrap();
+            v["hash"].as_str().unwrap().to_string()
+        };
+        let shown = |hash: String| {
+            let run = post_json(
+                &url,
+                "/v1/runs",
+                t,
+                serde_json::json!({"head": "acme/agent", "model": "m", "prompt": hash, "outputs": [hash]}),
+            );
+            let body = serde_json::json!({"head": "acme/agent", "run": run["manifest"]});
+            post_json(&url, "/v1/runs/show", t, body)["outputs"][0]["text"].clone()
+        };
+        assert_eq!(
+            shown(upload(&[("x-neleus-head", "acme/agent")])),
+            "the answer"
+        );
+        assert!(shown(upload(&[])).is_null());
+
+        let bad = br#"{"head": "a//b", "model": "m", "prompt": "p"}"#;
+        let err = http_request(&url, "POST", "/v1/runs", t, &[], Some(bad)).unwrap_err();
+        assert!(err.to_string().contains("400"), "{err}");
         handle.shutdown();
     }
 

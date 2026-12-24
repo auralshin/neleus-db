@@ -23,7 +23,7 @@ c.run("anthropic", "claude-sonnet-4-6").head("main").prompt(&question)
     .output(reply.as_bytes())?.commit()?;
 ```
 
-Methods: `health`, `blob_put`, `blob_get`, `put_document`, `commit`, `search`,
+Methods: `health`, `blob_put`, `blob_put_at`, `blob_get`, `put_document`, `commit`, `search`,
 `prove`, `verify`, `session_append`, `session_list`, `checkpoint`,
 `export_bundle`, `run` (builder: `head`, `agent_id`, `trace_id`, `prompt`,
 `system_prompt`, `retrieved_chunks`, `tool_call`, `usage`, `error`, `input`,
