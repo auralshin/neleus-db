@@ -11,8 +11,8 @@ use crate::object_store::ObjectStore;
 
 pub const MANIFEST_TAG: &[u8] = b"manifest:";
 const MANIFEST_REF_LEAF_TAG: &[u8] = b"manifest_leaf:";
-// v6 made `QueryManifest::params` required; v5 records no longer decode.
-pub const MANIFEST_SCHEMA_VERSION: u32 = 6;
+// v7 made `SignedRequest::body` required; v6 signed records no longer decode.
+pub const MANIFEST_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkingSpec {
@@ -26,6 +26,23 @@ pub struct ToolCallRef {
     pub tool: String,
     pub input: Option<Hash>,
     pub output: Option<Hash>,
+    /// Error class when the call failed, e.g. `"timeout"`; absent on success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Token counts as the provider reported them; cost as the caller priced it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    /// Millionths of a US dollar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros: Option<u64>,
 }
 
 /// Filterable chunk metadata. All fields optional + skip-if-empty so
@@ -240,6 +257,52 @@ pub struct RunManifest {
     /// that survives content erasure, so it must not itself be PII.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    /// What the record is when not a model call: `"tool"`, `"prompt"`,
+    /// `"agent"`, `"end"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Error class when the call itself failed, e.g. `"rate_limit"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Blob of the tool definitions offered to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Hash>,
+    /// Set on imported records (`"otlp"`, `"hook:<agent>"`): the sender's
+    /// claim, unchanged since arrival. Absent when the caller wrote the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Blob of the imported span or event as received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Hash>,
+}
+
+/// A label put on a run after the fact, e.g. `"resolved"` or `"wrong_answer"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeManifest {
+    pub schema_version: u32,
+    pub run: Hash,
+    pub label: String,
+    /// Principal that set the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    pub labelled_at: u64,
+}
+
+/// A named, fixed list of runs as of one commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetManifest {
+    pub schema_version: u32,
+    pub dataset: String,
+    pub commit: Hash,
+    pub runs: Vec<Hash>,
+    /// The filter that selected them, as JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+    pub created_at: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -450,13 +513,11 @@ impl ManifestReferences for RunManifest {
         // which knowledge-base chunks were in scope for this run.
         out.extend(self.retrieved_chunks.iter().copied());
         for call in &self.tool_calls {
-            if let Some(h) = call.input {
-                out.push(h);
-            }
-            if let Some(h) = call.output {
-                out.push(h);
-            }
+            out.extend(call.input);
+            out.extend(call.output);
         }
+        out.extend(self.tools);
+        out.extend(self.raw);
         out
     }
 }
@@ -668,6 +729,8 @@ mod tests {
                 tool: "search".into(),
                 input: None,
                 output: None,
+                error: None,
+                duration_ms: None,
             }],
             inputs: vec![bs.put(b"in").unwrap()],
             outputs: vec![bs.put(b"out").unwrap()],
@@ -684,6 +747,13 @@ mod tests {
             parent_span: None,
             delegated_from: Some("planner-v1".into()),
             subject: Some("user-42".into()),
+            kind: None,
+            error: None,
+            usage: None,
+            duration_ms: None,
+            tools: None,
+            origin: None,
+            raw: None,
         };
 
         let h = ms.put_manifest(&run).unwrap();
@@ -770,6 +840,13 @@ mod tests {
             parent_span: None,
             delegated_from: None,
             subject: None,
+            kind: None,
+            error: None,
+            usage: None,
+            duration_ms: None,
+            tools: None,
+            origin: None,
+            raw: None,
         };
         let _h = ms.put_manifest(&run).unwrap();
 
@@ -802,6 +879,13 @@ mod tests {
             parent_span: None,
             delegated_from: None,
             subject: None,
+            kind: None,
+            error: None,
+            usage: None,
+            duration_ms: None,
+            tools: None,
+            origin: None,
+            raw: None,
         };
         let missing = bs.put(b"missing").unwrap();
         assert!(prove_blob_inclusion(&run, missing).is_none());
@@ -836,6 +920,13 @@ mod tests {
             parent_span: None,
             delegated_from: None,
             subject: None,
+            kind: None,
+            error: None,
+            usage: None,
+            duration_ms: None,
+            tools: None,
+            origin: None,
+            raw: None,
         };
         let _h = ms.put_manifest(&run).unwrap();
 

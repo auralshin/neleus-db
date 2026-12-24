@@ -194,6 +194,11 @@ fn content_blobs(run: &RunManifest) -> Vec<Hash> {
     }
     v.extend(run.inputs.iter().copied());
     v.extend(run.outputs.iter().copied());
+    for call in &run.tool_calls {
+        v.extend(call.input);
+        v.extend(call.output);
+    }
+    v.extend(run.raw);
     v
 }
 
@@ -352,6 +357,13 @@ mod tests {
             parent_span: None,
             delegated_from: None,
             subject: Some(subject.into()),
+            kind: None,
+            error: None,
+            usage: None,
+            duration_ms: None,
+            tools: None,
+            origin: None,
+            raw: None,
         }
     }
 

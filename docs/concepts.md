@@ -20,9 +20,11 @@ content without the secret.
 - **Blobs**: raw bytes (chunk text, embeddings, prompts, outputs).
 - **Manifests**: typed DAG-CBOR objects that point at blobs:
   `DocManifest` (a chunked document), `ChunkManifest`, `SummaryManifest`,
-  `RunManifest` (one model call: prompt, params, inputs, outputs, retrieved
-  chunks), and `QueryManifest` (one retrieval: principal, query, commit
-  searched, hits). The last is the audit record.
+  `RunManifest` (one step of an agent: prompt, params, tool calls, token
+  use, errors, inputs, outputs, retrieved chunks), and `QueryManifest` (one
+  retrieval: principal, query, commit searched, hits). The last is the audit
+  record. `OutcomeManifest` is a label on a run and `DatasetManifest` a fixed
+  list of runs.
 - **State**: a versioned key/value map stored as a prolly tree (a Merkle
   search tree). The same key set always gives the same root. Node boundaries
   are keyed by the database secret so a writer cannot force huge nodes. Any
@@ -30,7 +32,9 @@ content without the secret.
   Session memory lives in a reserved keyspace of state.
 - **Commits**: `{parents, author, message, state_root, manifests, ...}`,
   optionally ML-DSA-65-signed. Each commit's state also indexes every manifest
-  committed so far under `__manifests__/`.
+  committed so far under `__manifests__/`, and numbers every run, label and
+  dataset in order under `__log__/`, so "all runs of this trace as of this
+  commit" has a state proof.
 
 ## Two planes
 
@@ -72,6 +76,10 @@ any past commit of a head.
    a consistency proof that show nothing was dropped.
 5. **Receipts and witnesses**: a signing server returns a signed receipt for
    each search; witnesses cosign checkpoints after checking they only grew.
+
+6. **Trace reports**: one HTML file holding every run of a trace as of a
+   commit, with the state proofs that the list is whole. See
+   [runs.md](runs.md).
 
 What a chunk proof shows is that a chunk was in the corpus at a commit. It does
 not show the chunk was retrieved; the retrieval record does that.

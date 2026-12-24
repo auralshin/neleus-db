@@ -51,12 +51,27 @@ pub fn manifest_index_key(manifest: Hash) -> Vec<u8> {
 }
 
 pub const MANIFEST_INDEX_PREFIX: &str = "__manifests__/";
+/// Numbered append-only lists in a head's state: `<list>/n` holds the length,
+/// `<list>/<seq>` each entry, so a state proof of both shows nothing is missing.
+pub const LOG_PREFIX: &str = "__log__/";
+
+fn log_key(list: &str, seq: u64) -> Vec<u8> {
+    format!("{LOG_PREFIX}{list}/{seq:016x}").into_bytes()
+}
+
+fn log_len_key(list: &str) -> Vec<u8> {
+    format!("{LOG_PREFIX}{list}/n").into_bytes()
+}
 
 /// The manifest index backs chunk proofs and session records name blobs the
 /// session API serves, so only commits and the session store write them.
 fn reject_reserved<'a>(keys: impl IntoIterator<Item = &'a [u8]>) -> Result<()> {
     for key in keys {
-        for prefix in [MANIFEST_INDEX_PREFIX, crate::session::SESSION_PREFIX] {
+        for prefix in [
+            MANIFEST_INDEX_PREFIX,
+            LOG_PREFIX,
+            crate::session::SESSION_PREFIX,
+        ] {
             if key.starts_with(prefix.as_bytes()) {
                 return Err(anyhow::anyhow!("state keys under '{prefix}' are reserved"));
             }
@@ -344,6 +359,50 @@ impl Database {
         message: &str,
         manifests: Vec<Hash>,
     ) -> Result<Hash> {
+        // Runs, labels and datasets are numbered as they are committed.
+        let now = crate::clock::now_unix()?;
+        let mut logged: Vec<(Hash, Vec<String>)> = Vec::new();
+        for m in &manifests {
+            if let Ok(bytes) = self
+                .object_store
+                .get_typed_bytes(crate::manifest::MANIFEST_TAG, *m)
+            {
+                let lists = crate::runs::lists_for(self, head, &bytes);
+                if !lists.is_empty() && !logged.iter().any(|(h, _)| h == m) {
+                    logged.push((*m, lists));
+                }
+            }
+        }
+        self.commit_logged(head, author, message, manifests, &logged, now)
+    }
+
+    pub fn log_len(&self, root: Hash, list: &str) -> Result<u64> {
+        match self.state_store.get(root, &log_len_key(list))? {
+            None => Ok(0),
+            Some(b) => Ok(u64::from_be_bytes(b.as_slice().try_into().map_err(
+                |_| anyhow::anyhow!("list '{list}' has a malformed length"),
+            )?)),
+        }
+    }
+
+    pub fn log_get(&self, root: Hash, list: &str, seq: u64) -> Result<Option<Vec<u8>>> {
+        self.state_store.get(root, &log_key(list, seq))
+    }
+
+    /// State keys proving entry `seq` of `list` and the list's length.
+    pub fn log_proof_keys(list: &str, seq: u64) -> (Vec<u8>, Vec<u8>) {
+        (log_key(list, seq), log_len_key(list))
+    }
+
+    fn commit_logged(
+        &self,
+        head: &str,
+        author: &str,
+        message: &str,
+        manifests: Vec<Hash>,
+        logged: &[(Hash, Vec<String>)],
+        now: u64,
+    ) -> Result<Hash> {
         for attempt in 0..DEFAULT_CAS_RETRIES {
             let parent = self.refs.head_get(head)?;
             let parents = parent.into_iter().collect::<Vec<_>>();
@@ -361,12 +420,54 @@ impl Database {
                     None => self.state_store.empty_root()?,
                 },
             };
-            let keys: Vec<Vec<u8>> = manifests.iter().map(|m| manifest_index_key(*m)).collect();
-            let state_root = if keys.is_empty() {
+            let mut writes: Vec<(Vec<u8>, Vec<u8>)> = manifests
+                .iter()
+                .map(|m| (manifest_index_key(*m), Vec::new()))
+                .collect();
+            // Lengths come from the root this commit builds on, so two
+            // writers cannot mint the same number. Each list maps to its next
+            // number and the time of its newest entry.
+            let mut tails: std::collections::BTreeMap<&str, (u64, u64)> = Default::default();
+            for (manifest, lists) in logged {
+                // A manifest the head already holds keeps its first number.
+                if self
+                    .state_store
+                    .get(base_root, &manifest_index_key(*manifest))?
+                    .is_some()
+                {
+                    continue;
+                }
+                for list in lists {
+                    let tail = match tails.get_mut(list.as_str()) {
+                        Some(t) => t,
+                        None => {
+                            let n = self.log_len(base_root, list)?;
+                            let last = match n.checked_sub(1) {
+                                Some(i) => match self.log_get(base_root, list, i)? {
+                                    Some(e) => crate::runs::parse_entry(&e)?.1,
+                                    None => 0,
+                                },
+                                None => 0,
+                            };
+                            tails.entry(list).or_insert((n, last))
+                        }
+                    };
+                    // Times never go back along a list, whatever the clock does.
+                    tail.1 = tail.1.max(now);
+                    writes.push((log_key(list, tail.0), crate::runs::entry(*manifest, tail.1)));
+                    tail.0 += 1;
+                }
+            }
+            for (list, (n, _)) in tails {
+                writes.push((log_len_key(list), n.to_be_bytes().to_vec()));
+            }
+            let state_root = if writes.is_empty() {
                 base_root
             } else {
-                let pairs: Vec<(&[u8], &[u8])> =
-                    keys.iter().map(|k| (k.as_slice(), &[][..])).collect();
+                let pairs: Vec<(&[u8], &[u8])> = writes
+                    .iter()
+                    .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                    .collect();
                 self.state_store
                     .for_head(head)
                     .set_many(base_root, &pairs)?

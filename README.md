@@ -24,8 +24,12 @@ rewritten afterwards.
   are signed with ML-DSA-65 (FIPS 204).
 - HTTP server: `serve` with API keys, reader/writer/admin roles, tenant
   isolation, and a bundled web console.
-- MCP server: `neleus-db mcp` gives MCP clients search, ingest, proofs, and
-  session memory over stdio.
+- MCP server: `neleus-db mcp` gives MCP clients search, ingest, proofs,
+  session memory, and their own run history over stdio.
+- Run history: every model call and tool call an agent makes, from your code,
+  Claude Code hooks or an OpenTelemetry exporter. Query failures, repeats and
+  cost, compare two runs, and hand over a trace as one file that verifies
+  offline. See [docs/runs.md](docs/runs.md).
 - Policy engine: rules checked at write time, with a tamper-evident event log.
 - Also: session memory with TTL, subject erasure, encryption at rest,
   replication (`db push` / `db pull`, to a peer or an S3 bucket).

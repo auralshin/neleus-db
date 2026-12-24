@@ -438,6 +438,32 @@ impl Client {
         )
     }
 
+    // ---- run history ----
+
+    /// List runs, newest first. `filters` holds fields of `POST /v1/runs/list`,
+    /// e.g. `json!({"status": "error"})`.
+    pub fn runs(&self, head: &str, filters: serde_json::Value) -> Result<serde_json::Value, Error> {
+        self.post("/v1/runs/list", &with_head(head, filters))
+    }
+
+    /// Totals and counts per group; `filters` may carry `group_by`.
+    pub fn run_stats(&self, head: &str, filters: serde_json::Value) -> Result<serde_json::Value, Error> {
+        self.post("/v1/runs/stats", &with_head(head, filters))
+    }
+
+    /// One run with its content (`{"run": ..}`) or a trace in order (`{"trace": ..}`).
+    pub fn run_show(&self, head: &str, which: serde_json::Value) -> Result<serde_json::Value, Error> {
+        self.post("/v1/runs/show", &with_head(head, which))
+    }
+
+    pub fn run_label(&self, head: &str, run: &str, label: &str) -> Result<serde_json::Value, Error> {
+        self.post("/v1/runs/label", &json!({"head": head, "run": run, "label": label}))
+    }
+
+    pub fn lesson(&self, head: &str, text: &str, runs: &[String]) -> Result<serde_json::Value, Error> {
+        self.post("/v1/runs/lesson", &json!({"head": head, "text": text, "runs": runs}))
+    }
+
     // ---- run capture ----
 
     pub fn run(&self, provider: &str, model: &str) -> Run<'_> {
@@ -453,8 +479,20 @@ impl Client {
             outputs: Vec::new(),
             retrieved: Vec::new(),
             message: None,
+            trace_id: None,
+            tool_calls: Vec::new(),
+            usage: None,
+            error: None,
         }
     }
+}
+
+fn with_head(head: &str, mut body: serde_json::Value) -> serde_json::Value {
+    if !body.is_object() {
+        body = json!({});
+    }
+    body["head"] = json!(head);
+    body
 }
 
 /// Records one model invocation; `commit()` persists it as a `RunManifest`.
@@ -470,6 +508,10 @@ pub struct Run<'a> {
     outputs: Vec<String>,
     retrieved: Vec<String>,
     message: Option<String>,
+    trace_id: Option<String>,
+    tool_calls: Vec<serde_json::Value>,
+    usage: Option<serde_json::Value>,
+    error: Option<String>,
 }
 
 impl Run<'_> {
@@ -505,6 +547,38 @@ impl Run<'_> {
         self.message = Some(msg.into());
         self
     }
+    pub fn trace_id(mut self, id: &str) -> Self {
+        self.trace_id = Some(id.into());
+        self
+    }
+    /// One tool call. `error` is a short class, e.g. `"timeout"`.
+    pub fn tool_call(
+        mut self,
+        tool: &str,
+        input: serde_json::Value,
+        output: serde_json::Value,
+        error: Option<&str>,
+        duration_ms: Option<u64>,
+    ) -> Self {
+        self.tool_calls.push(json!({
+            "tool": tool, "input": input, "output": output,
+            "error": error, "duration_ms": duration_ms,
+        }));
+        self
+    }
+    /// Token counts; `cost_micros` is millionths of a US dollar.
+    pub fn usage(mut self, input_tokens: u64, output_tokens: u64, cost_micros: Option<u64>) -> Self {
+        self.usage = Some(json!({
+            "input_tokens": input_tokens, "output_tokens": output_tokens,
+            "cost_micros": cost_micros,
+        }));
+        self
+    }
+    /// Mark the call itself as failed with a short class, e.g. `"rate_limit"`.
+    pub fn error(mut self, kind: &str) -> Self {
+        self.error = Some(kind.into());
+        self
+    }
 
     pub fn commit(self) -> Result<serde_json::Value, Error> {
         self.client.post(
@@ -518,6 +592,10 @@ impl Run<'_> {
                 "inputs": self.inputs,
                 "outputs": self.outputs,
                 "retrieved_chunks": self.retrieved,
+                "tool_calls": self.tool_calls,
+                "usage": self.usage,
+                "error": self.error,
+                "trace_id": self.trace_id,
                 "agent_id": self.agent_id,
                 "message": self.message,
                 "commit": true,

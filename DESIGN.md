@@ -86,12 +86,14 @@ height.
 
 ## Manifests
 
-Schema version 6. `DocManifest` (document, chunking spec, chunk hashes,
+Schema version 7. `DocManifest` (document, chunking spec, chunk hashes,
 optional vector per chunk),
 `ChunkManifest` (text, byte range, optional embedding and metadata),
-`SummaryManifest`, `RunManifest` (a model call with prompt, outputs, tool
-calls, retrieved chunks, and trace lineage; model identity is as declared by
-the caller), and `QueryManifest` (one retrieval record).
+`SummaryManifest`, `RunManifest` (one step of an agent: prompt, outputs, tool
+calls with their errors and timing, token use, retrieved chunks, and trace
+lineage; model identity is as declared by the caller), `OutcomeManifest` (a
+label on a run), `DatasetManifest` (a fixed list of runs), and `QueryManifest`
+(one retrieval record).
 
 `ChunkMetadata` carries tenant, doc type, language, validity window,
 expiration, and ACL tags. An empty ACL is public; otherwise the caller's ACL
@@ -112,6 +114,15 @@ a signing key signs every commit it makes.
 
 A commit that introduces manifests writes a `__manifests__/<hash>` key for each
 into its state.
+
+The same commit numbers each new run, label and dataset in a list kept in
+state: `__log__/<list>/n` holds the length and `__log__/<list>/<seq>` holds
+`manifest hash || recorded-at`. Lists are `run`, `t/<hex trace id>` (one per
+trace), `o/<run hash>` (labels of a run) and `dataset`. A manifest the head
+already holds is not numbered again, and recorded-at never goes back along a
+list. A run whose own blobs were written under another tenant prefix is not
+listed. State proofs of the length key and of each entry show a list is whole
+as of a commit; that is what a trace report carries.
 
 ## Retrieval record chain
 

@@ -107,6 +107,25 @@ hash is printed.
 - `checkpoint verify --head <h> [--public-key <hex>] [--require-signatures]`: Verify the chain to genesis.
 - `witness --url <u> --head <h> --key <seed> --state <file> [--server-key <hex>] [--token-env <var>]`: Cosign the peer's latest checkpoint after checking it extends the one in `--state`.
 
+## runs, hook
+
+Explained in [runs.md](runs.md). `runs` takes `--head <h>` (default `main`)
+before the subcommand; `--where key=value` repeats.
+
+- `runs put --file <json>`: Record a run from the fields of `POST /v1/runs`; `-` reads stdin.
+- `runs list [--where ...]`: List runs, newest first.
+- `runs show (--run <hash> | --trace <id>)`: One run, or a trace as a timeline; `--json` for the full record.
+- `runs stats [--group-by <field>] [--where ...]`: Totals and counts per group.
+- `runs diff <a> <b>`: What differs between two runs.
+- `runs label <run> <label>`: Put a label on a run.
+- `runs dataset [--name <n> [--where ...]] [--show <hash>]`: Fix the matching runs as a dataset; without `--name`, list datasets or show one.
+- `runs fixture <run>`: A run as a test case.
+- `runs export --out <file> [--content] [--where ...]`: Matching runs as JSON lines.
+- `runs report --trace <id> --out <file> [--no-content] [--withhold <hash>]...`: A trace as one HTML file that `neleus-verify --report` checks.
+- `runs lesson --text <s> --run <hash>...`: Store a lesson drawn from runs.
+- `hook [--head <h>]`: Record one Claude Code hook event from stdin. Always exits 0.
+- `hook install [--settings <file>]`: Add the hook to a Claude Code settings file (default `.claude/settings.local.json`).
+
 ## session
 
 - `session append --head <h> --session-id <id> [--role <r>] (--content <s> | --content-file <f>) [--ttl-secs <n>]`: Append a turn. Roles: `user`, `assistant`, `tool`, `summary`, ...
@@ -149,9 +168,10 @@ key, and backups and replicas keep their copies.
 
 - `mcp [--head <h>]`: Serve this database to an MCP client over stdio (default head `main`).
 
-Tools: `search` (keywords; recorded like every search, returns `commit` and
-`record`), `add_document`, `prove_chunk` (base64 proof for
-`neleus-verify --chunk-proof`), `session_append`, `session_list`. Calls run as
+Tools: `search` (keywords, optional `doc_type`; recorded like every search,
+returns `commit` and `record`), `add_document`, `prove_chunk` (base64 proof
+for `neleus-verify --chunk-proof`), `session_append`, `session_list`,
+`lesson_add`, `runs_list`, `runs_stats`, `run_show`. Calls run as
 principal `mcp` and pass through write policies. The process opens the
 database directly; no `serve` is needed. Client config:
 
@@ -185,7 +205,12 @@ neleus-verify <bundle> [--public-key <hex>] [--require-signature] [--anchor <che
               [--receipts <jsonl>] [--client-key <hex>]... [--witness <hex>... [--quorum <n>]] [--json]
 neleus-verify --receipt <json> --public-key <hex> [--json]
 neleus-verify --chunk-proof <file> [--public-key <hex>] [--anchor <checkpoint>] [--json]
+neleus-verify --report <html> [--public-key <hex>] [--json]
 ```
+
+`--report` checks a trace report from `runs report`: the page matches its
+record, the record holds every run of the trace as of its commit, and the
+content matches its hashes. See [runs.md](runs.md).
 
 `--receipts` checks saved receipts against the bundle; `--client-key` checks
 signed requests by those clients, with or without receipts: each signature

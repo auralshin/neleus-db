@@ -77,7 +77,31 @@ chain; others are a 400), `provider?`, `sdk_version?`, `agent_id?`,
 `trace_id?`, `parent_span?` (run manifest hash), `delegated_from?`,
 `subject?`, `started_at?`, `ended_at?` (default now), `commit?` (bool,
 default true; `false` returns `commit: null`), `message?` (default
-`"<model> run"`).
+`"<model> run"`). Also `tool_calls?[]` (`{ tool, input?, output?, error?,
+duration_ms? }`), `usage?` (`{ input_tokens, output_tokens, cached_tokens?,
+cost_micros? }`), `error?` (a short class), `duration_ms?`, `tools?` (tool
+definitions), `messages?` and `output?` (stored, then added to `inputs` and
+`outputs`), and `kind?` (`tool`, `prompt`, `agent`, `end`; with it `model` is
+optional).
+
+### Run history
+
+Explained in [runs.md](runs.md). Every body takes `head`; reads also take
+`commit` to answer as of a past commit. Reads are not searches and leave no
+retrieval record.
+
+- `POST /v1/runs/list` (reader): filters, `limit?`, `after?`, `order?` -> `{ head, covered, matched, more, runs[] }`
+- `POST /v1/runs/show` (reader): `{ run }` or `{ trace }` -> the run, or `{ trace, covered, runs[] }`, with content
+- `POST /v1/runs/stats` (reader): filters, `group_by?`, `bucket?`, `expect_every?` -> `{ covered, totals, groups[], repeated_calls, median_tokens, outliers[], gaps[] }`
+- `POST /v1/runs/diff` (reader): `{ a, b }` -> `{ first_difference, differences[], corpus }`
+- `POST /v1/runs/export` (reader): filters, `content?` -> JSON lines
+- `POST /v1/runs/fixture` (reader): `{ run }` -> `{ input, tool_mocks[], recorded_output[] }`
+- `POST /v1/runs/datasets` (reader): `{}` or `{ dataset }` -> datasets, or one dataset's runs
+- `POST /v1/runs/report` (reader): `{ trace, no_content?, withhold?[] }` -> an HTML file for `neleus-verify --report`
+- `POST /v1/runs/label` (writer): `{ run, label }` -> `{ outcome, commit }`
+- `POST /v1/runs/dataset` (writer): `{ name }` plus filters -> `{ dataset, name, runs, commit }`
+- `POST /v1/runs/lesson` (writer): `{ text, runs[] }` -> `{ manifest, commit, subject }`
+- `POST /v1/traces` (writer): OTLP/HTTP traces as JSON; head from the `x-neleus-head` header (default `main`) -> `{}` or `{ partialSuccess }`
 
 ### Blobs
 
@@ -174,7 +198,8 @@ signing key when `--sign-key` is set.
 
 `enforce` policies gate the write routes (`documents`, `runs`, `commits`,
 `blobs`, `state/set`, `state/delete`, `sessions/append`, `checkpoints`,
-`pack`) and `search`. A blocked write returns 403 `policy_violation` and is
+`pack`) and `search`. `traces`, `runs/label` and `runs/dataset` are gated as
+`runs`; `runs/lesson` as `documents`. A blocked write returns 403 `policy_violation` and is
 logged. See [policy.md](policy.md).
 
 ## Errors

@@ -41,6 +41,11 @@ pub struct BlobStore {
     salt_key: Key,
 }
 
+/// The part of a head before its first `/`, or `""`.
+pub fn namespace(head: &str) -> &str {
+    head.split_once('/').map_or("", |(s, _)| s)
+}
+
 impl BlobStore {
     /// Store keyed by an all-zero secret; for tests and tools without a database.
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -76,11 +81,18 @@ impl BlobStore {
     /// so one tenant cannot detect another's documents through dedup, and an
     /// id reveals nothing about short content without the database secret.
     pub fn for_head(&self, head: &str) -> Self {
-        let scope = head.split_once('/').map_or("", |(s, _)| s);
         Self {
-            salt_key: self.secret.derive(SALT_CONTEXT, scope.as_bytes()),
+            salt_key: self.secret.derive(SALT_CONTEXT, namespace(head).as_bytes()),
             ..self.clone()
         }
+    }
+
+    /// Whether `payload` (`salt || content`) was written in this handle's
+    /// namespace.
+    pub fn owns(&self, payload: &[u8]) -> bool {
+        payload.len() >= SALT_LEN
+            && blake3::keyed_hash(&self.salt_key.0, &payload[SALT_LEN..]).as_bytes()
+                == &payload[..SALT_LEN]
     }
 
     fn payload(&self, content: &[u8]) -> Vec<u8> {

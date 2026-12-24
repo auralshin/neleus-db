@@ -24,7 +24,8 @@ const USAGE: &str = "usage: neleus-verify <bundle> [--public-key <hex>] [--requi
 [--anchor <checkpoint>] [--receipts <jsonl>] [--client-key <hex>]... \
 [--witness <hex>... [--quorum <n>]] [--json]\n       \
 neleus-verify --receipt <json> --public-key <hex> [--json]\n       \
-neleus-verify --chunk-proof <cbor> [--public-key <hex>] [--anchor <checkpoint>] [--json]";
+neleus-verify --chunk-proof <cbor> [--public-key <hex>] [--anchor <checkpoint>] [--json]\n       \
+neleus-verify --report <html> [--public-key <hex>] [--json]";
 
 #[derive(Default)]
 struct Args {
@@ -38,6 +39,7 @@ struct Args {
     quorum: Option<String>,
     receipt: Option<PathBuf>,
     chunk_proof: Option<PathBuf>,
+    report: Option<PathBuf>,
     json: bool,
 }
 
@@ -60,6 +62,7 @@ fn main() -> ExitCode {
             "--quorum" => value().map(|v| args.quorum = Some(v)),
             "--receipt" => value().map(|v| args.receipt = Some(v.into())),
             "--chunk-proof" => value().map(|v| args.chunk_proof = Some(v.into())),
+            "--report" => value().map(|v| args.report = Some(v.into())),
             "--require-signature" => {
                 args.require_signature = true;
                 Ok(())
@@ -86,7 +89,9 @@ fn main() -> ExitCode {
         }
     }
 
-    let outcome = if let Some(path) = &args.chunk_proof {
+    let outcome = if let Some(path) = &args.report {
+        report(path, args.public_key.as_deref())
+    } else if let Some(path) = &args.chunk_proof {
         chunk_proof(path, args.public_key.as_deref(), args.anchor.as_deref())
     } else if let Some(path) = &args.receipt {
         receipt(path, args.public_key.as_deref())
@@ -114,6 +119,36 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn report(path: &PathBuf, public_key: Option<&str>) -> Result<(Value, String)> {
+    let file = std::fs::read_to_string(path)?;
+    let checked = neleus_db::report::verify(&neleus_db::report::parse(&file)?, public_key)?;
+    let signature = match (checked.signed, public_key) {
+        (true, Some(_)) => "signed by the given key",
+        (true, None) => "signed, by a key not checked: pass --public-key to tie it to a database",
+        (false, _) => "not signed: the file agrees with itself, but nothing ties it to a database",
+    };
+    Ok((
+        json!({
+            "valid": true,
+            "trace": checked.trace,
+            "commit": checked.commit.to_string(),
+            "records": checked.runs,
+            "signed": checked.signed,
+            "content_included": checked.content_included,
+            "content_withheld": checked.content_withheld,
+        }),
+        format!(
+            "VALID: all {} records of trace {} as of commit {}, unchanged.\n  \
+             commit: {signature}\n  content: {} included, {} left out",
+            checked.runs,
+            checked.trace,
+            checked.commit,
+            checked.content_included,
+            checked.content_withheld
+        ),
+    ))
 }
 
 fn verifier(public_key: Option<&str>) -> Result<Option<MlDsaVerifier>> {

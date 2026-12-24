@@ -240,51 +240,10 @@ class CliTransport:
 
     def put_run(self, fields: dict) -> tuple[str, Optional[str]]:
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            prompt_file = tmp_path / "prompt.bin"
-            prompt_file.write_bytes(fields.get("prompt", "").encode())
-            args = [
-                "manifest", "put-run",
-                "--model", fields["model"],
-                "--prompt-file", str(prompt_file),
-                "--started-at", str(fields["started_at"]),
-                "--ended-at", str(fields["ended_at"]),
-            ]
-            if fields.get("provider"):
-                args += ["--provider", fields["provider"]]
-            if fields.get("agent_id"):
-                args += ["--agent-id", fields["agent_id"]]
-            if fields.get("sdk_version"):
-                args += ["--sdk-version", fields["sdk_version"]]
-            if fields.get("system_prompt") is not None:
-                sp = tmp_path / "system_prompt.bin"
-                sp.write_bytes(fields["system_prompt"].encode())
-                args += ["--system-prompt-file", str(sp)]
-            if fields.get("model_parameters"):
-                params = tmp_path / "params.json"
-                params.write_text(
-                    json.dumps(fields["model_parameters"], sort_keys=True)
-                )
-                args += ["--params-json", str(params)]
-            for h in fields.get("inputs", []):
-                args += ["--io-hashes", f"in:{h}"]
-            for h in fields.get("outputs", []):
-                args += ["--io-hashes", f"out:{h}"]
-            for h in fields.get("retrieved_chunks", []):
-                args += ["--retrieved-chunk", h]
-            manifest = self.cli(args)["manifest_hash"]
-
-        if fields.get("commit", True):
-            commit = self.cli([
-                "commit", "new",
-                "--head", fields["head"],
-                "--author", fields.get("author", "agent"),
-                "--message", fields.get("message", "agent run"),
-                "--manifest", manifest,
-            ])["commit_hash"]
-        else:
-            commit = None
-        return manifest, commit
+            path = Path(tmp) / "run.json"
+            path.write_text(json.dumps(fields))
+            out = self.cli(["runs", "--head", fields["head"], "put", "--file", str(path)])
+        return out["manifest"], out.get("commit")
 
 
 # --------------------------------------------------------------------------- #
@@ -435,6 +394,29 @@ class Client:
     def health(self) -> dict:
         return self._t.request("GET", "/v1/health")
 
+    # Run history. `filters` are the fields of `POST /v1/runs/list`, e.g.
+    # {"status": "error", "tool": "search", "from": 1700000000}.
+    def runs(self, head: str, filters: Optional[dict] = None) -> dict:
+        return self._t.request("POST", "/v1/runs/list", {"head": head, **(filters or {})})
+
+    def run_stats(self, head: str, group_by: Optional[str] = None,
+                  filters: Optional[dict] = None) -> dict:
+        return self._t.request("POST", "/v1/runs/stats",
+                               {"head": head, "group_by": group_by, **(filters or {})})
+
+    def run_show(self, head: str, *, run: Optional[str] = None,
+                 trace: Optional[str] = None) -> dict:
+        return self._t.request("POST", "/v1/runs/show",
+                               {"head": head, "run": run, "trace": trace})
+
+    def run_label(self, head: str, run: str, label: str) -> dict:
+        return self._t.request("POST", "/v1/runs/label",
+                               {"head": head, "run": run, "label": label})
+
+    def lesson(self, head: str, text: str, runs: list[str]) -> dict:
+        return self._t.request("POST", "/v1/runs/lesson",
+                               {"head": head, "text": text, "runs": runs})
+
 
 # --------------------------------------------------------------------------- #
 # run capture
@@ -471,6 +453,9 @@ class AgentRun:
         self._input_hashes: list[str] = []
         self._output_hashes: list[str] = []
         self._retrieved_chunk_hashes: list[str] = []
+        self._tool_calls: list[dict] = []
+        self._usage: Optional[dict] = None
+        self._error: Optional[str] = None
         self._started_at: int = 0
         self._aborted = False
         self._manifest_hash: Optional[str] = None
@@ -481,8 +466,19 @@ class AgentRun:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        if not self._aborted and exc_type is None:
+        if exc_type is None:
+            if not self._aborted:
+                self.commit()
+            return False
+        # A failed call is recorded too, with the exception's class as its error.
+        if self._aborted or not issubclass(exc_type, Exception):
+            return False
+        if self._error is None:
+            self._error = exc_type.__name__
+        try:
             self.commit()
+        except Exception:
+            pass  # the caller's exception wins
         return False
 
     def system_prompt(self, text: str | bytes) -> "AgentRun":
@@ -507,6 +503,31 @@ class AgentRun:
         self._retrieved_chunk_hashes.extend(chunk_hashes)
         return self
 
+    def tool_call(self, tool: str, input: Any = None, output: Any = None, *,
+                  error: Optional[str] = None,
+                  duration_ms: Optional[int] = None) -> "AgentRun":
+        """Record one tool call. `error` is a short class, e.g. "timeout"."""
+        self._tool_calls.append({
+            "tool": tool, "input": input, "output": output,
+            "error": error, "duration_ms": duration_ms,
+        })
+        return self
+
+    def usage(self, input_tokens: int = 0, output_tokens: int = 0, *,
+              cached_tokens: Optional[int] = None,
+              cost_micros: Optional[int] = None) -> "AgentRun":
+        """Token counts; `cost_micros` is millionths of a US dollar."""
+        self._usage = {
+            "input_tokens": input_tokens, "output_tokens": output_tokens,
+            "cached_tokens": cached_tokens, "cost_micros": cost_micros,
+        }
+        return self
+
+    def error(self, kind: str) -> "AgentRun":
+        """Mark the call itself as failed with a short class, e.g. "rate_limit"."""
+        self._error = kind
+        return self
+
     def abort(self) -> None:
         """Suppress the auto-commit on __exit__."""
         self._aborted = True
@@ -523,6 +544,9 @@ class AgentRun:
             "inputs": self._input_hashes,
             "outputs": self._output_hashes,
             "retrieved_chunks": self._retrieved_chunk_hashes,
+            "tool_calls": self._tool_calls,
+            "usage": self._usage,
+            "error": self._error,
             "agent_id": self._agent_id,
             "trace_id": self._trace_id,
             "parent_span": self._parent_span,

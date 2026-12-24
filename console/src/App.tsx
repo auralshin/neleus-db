@@ -5,16 +5,18 @@ import { Trident, GitHubIcon } from "./components/icons";
 import { REPO } from "./links";
 import { Overview } from "./components/Overview";
 import { AuditLog } from "./components/AuditLog";
+import { Runs } from "./components/Runs";
 import { Inspector } from "./components/Inspector";
 import { Policies } from "./components/Policies";
 import { Monitor } from "./components/Monitor";
 import { Violations } from "./components/Violations";
 
-type View = "overview" | "audit" | "inspect" | "policies" | "monitor" | "violations";
+type View = "overview" | "runs" | "audit" | "inspect" | "policies" | "monitor" | "violations";
 type ConnState = "off" | "on" | "err";
 
 const TABS: { id: View; label: string }[] = [
   { id: "overview", label: "Overview" },
+  { id: "runs", label: "Runs" },
   { id: "audit", label: "Audit log" },
   { id: "inspect", label: "Inspector" },
   { id: "policies", label: "Policies" },
@@ -135,6 +137,7 @@ export default function App() {
         ) : (
           <div key={`${epoch}-${view}`}>
             {view === "overview" && <Overview conn={conn} onStatus={onStatus} />}
+            {view === "runs" && <Runs conn={conn} onStatus={onStatus} />}
             {view === "audit" && <AuditLog conn={conn} onStatus={onStatus} />}
             {view === "inspect" && <Inspector conn={conn} onStatus={onStatus} />}
             {view === "policies" && <Policies conn={conn} onStatus={onStatus} />}

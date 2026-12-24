@@ -111,6 +111,7 @@ fn tools() -> Vec<Value> {
                 "query": text("Words to search for."),
                 "top_k": {"type": "integer", "description": "Results to return (default 5, max 50)."},
                 "commit": text("Search this past commit instead of the newest."),
+                "doc_type": text("Only documents of this type, e.g. `lesson`."),
             }),
             &["query"],
         ),
@@ -150,6 +151,61 @@ fn tools() -> Vec<Value> {
             "Read back a session's saved turns, oldest first.",
             json!({"session_id": text("Session to read.")}),
             &["session_id"],
+        ),
+        tool(
+            "lesson_add",
+            "Store a lesson learned from past runs so later searches with `doc_type` \
+             `lesson` find it. Erasing the runs' subject removes the lesson.",
+            json!({
+                "text": text("The lesson, in a sentence or two."),
+                "runs": {"type": "array", "items": {"type": "string"},
+                         "description": "Hashes of the runs it was drawn from (1 to 16)."},
+            }),
+            &["text", "runs"],
+        ),
+        tool(
+            "runs_list",
+            "List recorded agent runs, newest first, with their tool calls, errors, token use \
+             and flags. Every filter is optional.",
+            json!({
+                "status": text("`ok` or `error` (the call or one of its tool calls failed)."),
+                "tool": text("Only runs that called this tool."),
+                "error": text("Only runs with this error class, e.g. `timeout`."),
+                "flag": text("One of: run_error, tool_error, no_result, repeated_call, loop_end, zero_hits."),
+                "agent": text("Only this agent."),
+                "trace": text("Only this trace (one task or session)."),
+                "label": text("Only runs carrying this label."),
+                "text": text("Words that must all appear in the run's prompt, output or tool data."),
+                "from": {"type": "integer", "description": "Recorded at or after this Unix time."},
+                "to": {"type": "integer", "description": "Recorded at or before this Unix time."},
+                "limit": {"type": "integer", "description": "Runs to return (default 100, max 1000)."},
+            }),
+            &[],
+        ),
+        tool(
+            "runs_stats",
+            "Count recorded runs: totals, counts per group, repeated tool calls, unusually \
+             large runs. Takes the filters of `runs_list`.",
+            json!({
+                "group_by": text("tool, error, agent, model, flag, label, trace, subject, prompt or kind."),
+                "bucket": {"type": "integer", "description": "Also split by time, in seconds per bucket."},
+                "status": text("`ok` or `error`."),
+                "tool": text("Only runs that called this tool."),
+                "agent": text("Only this agent."),
+                "from": {"type": "integer", "description": "Recorded at or after this Unix time."},
+                "to": {"type": "integer", "description": "Recorded at or before this Unix time."},
+            }),
+            &[],
+        ),
+        tool(
+            "run_show",
+            "Read one run in full (prompt, tool inputs and outputs, output), or every run of \
+             a trace in order. Give `run` or `trace`.",
+            json!({
+                "run": text("Run hash from `runs_list`."),
+                "trace": text("Trace id."),
+            }),
+            &[],
         ),
     ]
 }
@@ -199,7 +255,13 @@ fn call(engine: &Engine, head: &str, name: &str, args: &Value) -> Result<Value> 
                     embedding: None,
                 },
                 top_k.clamp(1, MAX_TOP_K) as usize,
-                &SearchFilter::default(),
+                &SearchFilter {
+                    doc_type: args
+                        .get("doc_type")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    ..Default::default()
+                },
                 Some(PRINCIPAL),
             )?;
             let blobs = db.blob_store.for_head(head);
@@ -278,6 +340,13 @@ fn call(engine: &Engine, head: &str, name: &str, args: &Value) -> Result<Value> 
                 .collect::<Result<Vec<Value>>>()?;
             Ok(json!({"turns": turns}))
         }
+        "lesson_add" => {
+            gate("documents")?;
+            crate::runs::lesson(engine, head, PRINCIPAL, None, args)
+        }
+        "runs_list" => crate::runs::list(engine, head, args),
+        "runs_stats" => crate::runs::stats(engine, head, args),
+        "run_show" => crate::runs::show(engine, head, args),
         other => bail!("unknown tool '{other}'"),
     }
 }
@@ -357,7 +426,11 @@ mod tests {
                 "add_document",
                 "prove_chunk",
                 "session_append",
-                "session_list"
+                "session_list",
+                "lesson_add",
+                "runs_list",
+                "runs_stats",
+                "run_show"
             ]
         );
         assert_eq!(replies[3]["error"]["code"], -32700);
@@ -422,5 +495,35 @@ mod tests {
             .map(|t| t["content"].as_str().unwrap())
             .collect();
         assert_eq!(said, ["first", "second"]);
+    }
+
+    #[test]
+    fn an_agent_can_read_the_run_history() {
+        let (_tmp, engine) = engine();
+        let v = json!({"model": "m", "prompt": "p", "trace_id": "t",
+                       "tool_calls": [{"tool": "fetch", "input": "u", "error": "timeout"}]});
+        let run = crate::runs::build(engine.db(), "main", &v, 1).unwrap();
+        crate::runs::record(&engine, "main", "t", "m", &[run], false).unwrap();
+
+        let (listed, failed) = call_tool(&engine, "runs_list", json!({"status": "error"}));
+        assert!(!failed, "{listed}");
+        assert_eq!(listed["runs"][0]["tool_calls"][0]["error"], "timeout");
+        let (counted, _) = call_tool(&engine, "runs_stats", json!({"group_by": "error"}));
+        assert_eq!(counted["groups"][0]["key"], "timeout");
+        let (shown, _) = call_tool(&engine, "run_show", json!({"trace": "t"}));
+        assert_eq!(shown["runs"][0]["tool_calls"][0]["input"]["text"], "u");
+
+        let run = listed["runs"][0]["run"].clone();
+        let lesson = json!({"text": "fetch times out on large pages", "runs": [run]});
+        assert!(!call_tool(&engine, "lesson_add", lesson).1);
+        let query = json!({"query": "fetch large pages", "doc_type": "lesson"});
+        let (found, _) = call_tool(&engine, "search", query);
+        assert_eq!(found["hits"].as_array().unwrap().len(), 1, "{found}");
+        let (none, _) = call_tool(
+            &engine,
+            "search",
+            json!({"query": "fetch", "doc_type": "faq"}),
+        );
+        assert!(none["hits"].as_array().unwrap().is_empty());
     }
 }

@@ -619,6 +619,713 @@
         }
       }
     },
+    "/v1/traces": {
+      "post": {
+        "summary": "Receive OTLP/HTTP traces (JSON encoding)",
+        "description": "Body is an OTLP ExportTraceServiceRequest. Spans in the OpenTelemetry GenAI or OpenInference dialect become runs in one commit; other spans are passed over. The head comes from the `x-neleus-head` header (default `main`). Compressed or protobuf bodies get 415.",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "writer",
+        "parameters": [
+          {
+            "name": "x-neleus-head",
+            "in": "header",
+            "schema": {
+              "type": "string",
+              "default": "main"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "partialSuccess": {
+                      "type": "object",
+                      "properties": {
+                        "rejectedSpans": {
+                          "type": "string"
+                        },
+                        "errorMessage": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/list": {
+      "post": {
+        "summary": "List runs, newest first",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/RunFilter"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "limit": {
+                        "type": "integer"
+                      },
+                      "after": {
+                        "type": "integer"
+                      },
+                      "order": {
+                        "type": "string",
+                        "enum": [
+                          "asc",
+                          "desc"
+                        ]
+                      }
+                    },
+                    "required": []
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/show": {
+      "post": {
+        "summary": "One run with its content, or a trace in order",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "commit": {
+                    "type": "string",
+                    "description": "64-hex BLAKE3 hash"
+                  },
+                  "run": {
+                    "type": "string",
+                    "description": "64-hex BLAKE3 hash"
+                  },
+                  "trace": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "head"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/stats": {
+      "post": {
+        "summary": "Totals and counts per group",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/RunFilter"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "group_by": {
+                        "type": "string"
+                      },
+                      "bucket": {
+                        "type": "integer"
+                      },
+                      "expect_every": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": []
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/diff": {
+      "post": {
+        "summary": "What differs between two runs",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "a": {
+                    "type": "string",
+                    "description": "64-hex BLAKE3 hash"
+                  },
+                  "b": {
+                    "type": "string",
+                    "description": "64-hex BLAKE3 hash"
+                  }
+                },
+                "required": [
+                  "head",
+                  "a",
+                  "b"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/fixture": {
+      "post": {
+        "summary": "A run as a test case",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "run": {
+                    "type": "string",
+                    "description": "64-hex BLAKE3 hash"
+                  }
+                },
+                "required": [
+                  "head",
+                  "run"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/datasets": {
+      "post": {
+        "summary": "List datasets, or the runs of one",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "dataset": {
+                    "type": "string",
+                    "description": "64-hex BLAKE3 hash"
+                  }
+                },
+                "required": [
+                  "head"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/export": {
+      "post": {
+        "summary": "Matching runs as JSON lines",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/RunFilter"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "content": {
+                        "type": "boolean",
+                        "description": "Include each run's text"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/report": {
+      "post": {
+        "summary": "A trace as one HTML file that neleus-verify checks offline",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "reader",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "trace": {
+                    "type": "string"
+                  },
+                  "no_content": {
+                    "type": "boolean"
+                  },
+                  "withhold": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    }
+                  }
+                },
+                "required": [
+                  "head",
+                  "trace"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/lesson": {
+      "post": {
+        "summary": "Store a lesson drawn from runs as a searchable document",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "runs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "description": "64-hex BLAKE3 hash"
+                    }
+                  }
+                },
+                "required": [
+                  "head",
+                  "text",
+                  "runs"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/label": {
+      "post": {
+        "summary": "Put a label on a run",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "run": {
+                    "type": "string",
+                    "description": "64-hex BLAKE3 hash"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "head",
+                  "run",
+                  "label"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/dataset": {
+      "post": {
+        "summary": "Fix the matching runs as a named dataset",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "writer",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/RunFilter"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/commits": {
       "post": {
         "summary": "Commit manifests to a head",
@@ -2105,11 +2812,166 @@
           },
           "message": {
             "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "Set when the record is not a model call: tool, prompt, agent, end. `model` may then be omitted."
+          },
+          "output": {
+            "type": "string",
+            "description": "Output text; stored and added to `outputs`."
+          },
+          "messages": {
+            "description": "Full message list; stored and added to `inputs`."
+          },
+          "tools": {
+            "description": "Tool definitions offered to the model."
+          },
+          "tool_calls": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "tool": {
+                  "type": "string"
+                },
+                "input": {
+                  "description": "Text or JSON"
+                },
+                "output": {
+                  "description": "Text or JSON"
+                },
+                "error": {
+                  "type": "string",
+                  "description": "Error class when the call failed, e.g. timeout"
+                },
+                "duration_ms": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "tool"
+              ]
+            }
+          },
+          "usage": {
+            "type": "object",
+            "properties": {
+              "input_tokens": {
+                "type": "integer"
+              },
+              "output_tokens": {
+                "type": "integer"
+              },
+              "cached_tokens": {
+                "type": "integer"
+              },
+              "cost_micros": {
+                "type": "integer",
+                "description": "Millionths of a US dollar"
+              }
+            }
+          },
+          "error": {
+            "type": "string",
+            "description": "Error class when the call itself failed, e.g. rate_limit"
+          },
+          "duration_ms": {
+            "type": "integer"
           }
         },
         "required": [
-          "head",
-          "model"
+          "head"
+        ]
+      },
+      "RunFilter": {
+        "type": "object",
+        "description": "Every filter is optional and must match exactly.",
+        "properties": {
+          "head": {
+            "type": "string"
+          },
+          "commit": {
+            "type": "string",
+            "description": "Answer as of this commit on the head"
+          },
+          "from": {
+            "type": "integer",
+            "description": "Recorded at or after (Unix seconds)"
+          },
+          "to": {
+            "type": "integer"
+          },
+          "trace": {
+            "type": "string"
+          },
+          "agent": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "delegated_from": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "error"
+            ]
+          },
+          "flag": {
+            "type": "string",
+            "enum": [
+              "run_error",
+              "tool_error",
+              "no_result",
+              "repeated_call",
+              "loop_end",
+              "zero_hits"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "chunk": {
+            "type": "string",
+            "description": "64-hex BLAKE3 hash"
+          },
+          "prompt": {
+            "type": "string",
+            "description": "64-hex BLAKE3 hash"
+          },
+          "system_prompt": {
+            "type": "string",
+            "description": "64-hex BLAKE3 hash"
+          },
+          "text": {
+            "type": "string",
+            "description": "Words that must all appear in the run's content"
+          }
+        },
+        "required": [
+          "head"
         ]
       }
     }
