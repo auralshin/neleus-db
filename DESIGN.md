@@ -56,7 +56,10 @@ the secret. Proofs carry the payload; `ChunkProof::chunk_content` strips the
 salt.
 
 Replicas must share the secret (`db init --replica-of <url>`). Sync refuses to
-merge databases whose secrets or encryption configs differ.
+merge databases whose secrets or encryption configs differ. A merge also takes
+the peer's search records, event log and cosignatures and carries out the
+erasures it logged; it is refused when both sides hold records or events the
+other lacks.
 
 ## State
 
@@ -165,6 +168,8 @@ named entries, a BLAKE3 footer, and an optional ML-DSA-65 signature over it.
   (consistency from the window's log to the checkpoint's pin, or back) shows
   the window is complete without the records between
 - `cosignatures/<witness>`: witness cosignatures of the latest checkpoint
+- `requests/<blob>`: for client-signed searches in the window, the signed
+  request bytes and the query blobs they name, unless erased
 - with `--anchor`: `anchor/<hash>`, `anchor_inclusion`, `anchor_proof`, and
   `anchor_records_proof` from the retained checkpoint's pin
 
@@ -178,8 +183,9 @@ A server with a signing key returns a receipt with each search: the record's
 bytes and the head, signed. A client keeps its receipts and later checks them
 against a bundle (`neleus-verify --receipts`); a record missing from the
 bundle, or different from the receipt, fails. API keys with a client public
-key must sign each search request; the record keeps that signature and the
-request's µ.
+key must sign each search request; the record keeps that signature, the
+request's µ and a blob of the signed bytes. With the client's key a verifier
+checks those bytes name the record's head, mode, pinned commit and query.
 
 A witness (`neleus-db witness`) fetches a head's latest checkpoint, checks it
 extends the one it cosigned last in both logs, and posts a cosignature.

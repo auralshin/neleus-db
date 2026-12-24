@@ -17,11 +17,16 @@
   checkpoint after checking it extends the last one they saw
   (`neleus-db witness`, `neleus-verify --witness ... --quorum <n>`).
 - **Forged or replayed search**: a key added with `--client-key` must sign
-  every search; a bundle with the same signed request twice is rejected.
+  every search. The signed bytes are kept with the record, so
+  `neleus-verify --client-key` checks they name its head, mode and query; a
+  bundle with the same signed request twice is rejected. Hits are covered by
+  receipts, not by the client's signature. Bundles therefore carry the text of
+  client-signed requests until it is erased.
 - **Quantum attacker**: neleus's own signatures are ML-DSA-65 (FIPS 204) and
   its proofs are hash-based (BLAKE3). The TLS proxy and the `aws` CLI use
   whatever their own transport offers.
-- **Abusive client**: body limits (8 MiB JSON), 256 connections, `top_k` ≤ 1000.
+- **Abusive client**: body limits (8 MiB JSON), 256 connections, `top_k` ≤ 1000,
+  `query` ≤ 64 KiB, 32 witness keys per checkpoint.
 
 ## Encryption at rest
 

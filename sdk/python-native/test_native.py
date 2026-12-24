@@ -42,16 +42,17 @@ class NativeBinding(unittest.TestCase):
 
         proof = self.db.prove(commit, hits[0]["chunk"])
         self.assertIsInstance(proof, bytes)
-        verdict = self.db.verify_proof(proof)
+        verdict = self.db.verify_proof(proof, commit, hits[0]["chunk"])
         self.assertTrue(verdict["valid"])
         self.assertEqual(verdict["anchor"], "doc")
+        self.assertFalse(self.db.verify_proof(proof, commit, commit)["valid"])
 
     def test_tampered_proof_is_invalid(self):
         _, commit = self._seed()
         hits = self.db.search("main", "verifiable audit", mode="semantic", top_k=1)
         proof = bytearray(self.db.prove(commit, hits[0]["chunk"]))
         proof[len(proof) // 2] ^= 0xFF
-        verdict = self.db.verify_proof(bytes(proof))
+        verdict = self.db.verify_proof(bytes(proof), commit, hits[0]["chunk"])
         self.assertFalse(verdict["valid"])
 
     def test_audit_export(self):

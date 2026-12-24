@@ -195,6 +195,42 @@ pub fn append(db_root: &Path, kind: &str, data: Value) -> Result<Event> {
     Ok(event)
 }
 
+/// Entries a peer's verified log has past ours. A log that is neither a prefix
+/// nor an extension of ours is an error.
+pub fn missing(db_root: &Path, remote_root: &Path) -> Result<Vec<Event>> {
+    verify(remote_root)?;
+    let (ours, mut theirs) = (read(db_root)?, read(remote_root)?);
+    let shared = ours.len().min(theirs.len());
+    if shared > 0 && ours[shared - 1].hash != theirs[shared - 1].hash {
+        bail!("the event logs differ: each side logged events the other lacks");
+    }
+    Ok(theirs.split_off(shared))
+}
+
+/// Append a peer's entries; the first must link to our last.
+pub fn extend(db_root: &Path, entries: &[Event]) -> Result<()> {
+    let Some(first) = entries.first() else {
+        return Ok(());
+    };
+    let dir = db_root.join("meta");
+    fs::create_dir_all(&dir)?;
+    let _lock = crate::lock::flock_exclusive(dir.join(".events.lock"), Duration::from_secs(10))?;
+    let path = log_path(db_root);
+    truncate_torn_tail(&path)?;
+    if read_tip(db_root)?.map_or(String::new(), |t| t.hash) != first.prev {
+        bail!("the event log changed during the merge; pull again");
+    }
+    let mut lines = Vec::new();
+    for e in entries {
+        serde_json::to_writer(&mut lines, e)?;
+        lines.push(b'\n');
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(&lines)?;
+    crate::atomic::maybe_sync_file(&file)?;
+    Ok(crate::atomic::maybe_sync_dir(&dir)?)
+}
+
 /// Walk the chain, recomputing each hash and checking the back-links. Returns
 /// the verified entry count.
 pub fn verify(db_root: &Path) -> Result<u64> {

@@ -16,7 +16,7 @@ let c = Client::connect("neleus://nlk_...@127.0.0.1:7117")?; // or Client::new(u
 c.put_document("main", "kb.md", "policy text", DocOpts::default())?;
 let res = c.search("main", SearchOpts { query: Some("reset policy".into()), ..Default::default() })?;
 let proof = c.prove(&res.commit, &res.hits[0].chunk, true, None)?;
-assert!(c.verify(&proof)?.valid);
+assert!(c.verify(&proof, &res.commit, &res.hits[0].chunk)?.valid);
 std::fs::write("q1.nelaudit", c.export_bundle("main", None, None)?)?;
 
 c.run("anthropic", "claude-sonnet-4-6").head("main").prompt(&question)

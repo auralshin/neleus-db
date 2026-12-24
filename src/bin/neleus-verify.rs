@@ -147,7 +147,13 @@ fn chunk_proof(
         );
     }
     Ok((
-        json!({"valid": true, "anchor": kind, "checkpoint": checkpoint}),
+        json!({
+            "valid": true,
+            "anchor": kind,
+            "checkpoint": checkpoint,
+            "commit": proof.commit.to_string(),
+            "chunk": proof.chunk_hash.to_string(),
+        }),
         format!(
             "VERIFIED: chunk {} in {kind} {}",
             proof.chunk_hash, proof.manifest_hash
@@ -281,10 +287,11 @@ fn bundle(args: &Args) -> Result<(Value, String)> {
     }
     if let Some(r) = &reconciled {
         text.push_str(&format!(
-            "\nreceipts: {} checked, {} outside the bundle; signed requests: {} verified, {} without a given client key",
+            "\nreceipts: {} checked, {} outside the bundle; signed requests: {} verified, {} signed but not tied to their record, {} without a given client key",
             r.receipts - r.not_covered,
             r.not_covered,
             r.requests_verified,
+            r.requests_unbound,
             r.requests_unverified
         ));
     }

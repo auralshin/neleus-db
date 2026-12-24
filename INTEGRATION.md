@@ -102,7 +102,7 @@ c = neleus.connect("neleus://nlk_…@127.0.0.1:7117")
 c.put_document("main", "nda.txt", open("nda.txt").read())
 res = c.search("main", query=question, top_k=3)
 proof = c.prove(res["commit"], res["hits"][0]["chunk"])
-assert c.verify(proof)["valid"]
+assert c.verify(proof, res["commit"], res["hits"][0]["chunk"])["valid"]
 ```
 
 Run capture stores a model call (prompt, retrieved chunks, output) as a
@@ -141,7 +141,7 @@ await withRun(db, { provider: "anthropic", model: "claude-sonnet-4-6", agentId: 
   });
 
 const proof = await db.prove(res.commit, res.hits[0].chunk);
-console.assert((await db.verify(proof)).valid);
+console.assert((await db.verify(proof, res.commit, res.hits[0].chunk)).valid);
 ```
 
 ## Rust, in process
@@ -176,7 +176,7 @@ use neleus_client::{Client, SearchOpts};
 let c = Client::connect("neleus://nlk_…@127.0.0.1:7117")?;
 let res = c.search("main", SearchOpts { query: Some("policy".into()), ..Default::default() })?;
 let proof = c.prove(&res.commit, &res.hits[0].chunk, true, None)?;
-assert!(c.verify(&proof)?.valid);
+assert!(c.verify(&proof, &res.commit, &res.hits[0].chunk)?.valid);
 ```
 
 ## Proofs and audit bundles
@@ -227,6 +227,8 @@ Keep receipts as JSON lines and reconcile them with a bundle:
 **Signed requests.** `auth add-key ... --client-key <hex>` makes that key sign
 every search (`clientKey` in TypeScript, `with_client_key` in Rust; the
 stdlib Python SDK cannot sign). Unsigned searches by it are refused.
+`neleus-verify <bundle> --client-key <hex>` checks each signature is on the
+search its record describes.
 
 **Witnesses.** An auditor runs, on a schedule,
 `neleus-db witness --url <server> --head main --key w.key --state w-main.json`

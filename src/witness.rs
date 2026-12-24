@@ -24,6 +24,8 @@ use crate::merkle::{
 use crate::signing::{MlDsaSigner, MlDsaVerifier};
 
 const COSIGNATURE_TAG: &[u8] = b"cosignature:";
+/// Witness keys kept per checkpoint.
+const MAX_COSIGNATURES: usize = 32;
 
 /// A head's latest checkpoint and the proofs that it extends an older one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,7 +249,33 @@ pub fn store_cosignature(db: &Database, head: &str, c: &Cosignature) -> Result<(
     let dir = db.root.join("cosignatures").join(checkpoint.to_string());
     crate::atomic::create_dir_durable(&dir)?;
     let name = key_id.trim_start_matches("ml-dsa-65:");
+    if !dir.join(name).exists() && fs::read_dir(&dir)?.count() >= MAX_COSIGNATURES {
+        bail!("bad request: checkpoint {checkpoint} already has {MAX_COSIGNATURES} cosignatures");
+    }
     crate::atomic::write_atomic(&dir.join(name), &serde_json::to_vec(c)?)
+}
+
+/// Keep a peer tree's valid cosignatures of checkpoints held here.
+pub fn adopt_cosignatures(db: &Database, remote_root: &Path) -> Result<()> {
+    let Ok(dirs) = fs::read_dir(remote_root.join("cosignatures")) else {
+        return Ok(());
+    };
+    let store = CheckpointStore::new(db);
+    for dir in dirs {
+        let Ok(files) = fs::read_dir(dir?.path()) else {
+            continue;
+        };
+        for file in files {
+            let Ok(c) = serde_json::from_slice::<Cosignature>(&fs::read(file?.path())?) else {
+                continue;
+            };
+            if let Ok(cp) = c.checkpoint.parse().and_then(|h| store.get(h)) {
+                // A peer's junk must not block the merge.
+                let _ = store_cosignature(db, &cp.head, &c);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Stored cosignatures of `checkpoint`, as (witness fingerprint, JSON bytes).
@@ -451,5 +479,20 @@ mod tests {
         let mut bad = c.clone();
         bad.time += 1;
         assert!(store_cosignature(db, "main", &bad).is_err());
+
+        // The cap counts witness keys; a held key can still re-sign.
+        let dir = db.root.join("cosignatures").join(second.to_string());
+        for i in 1..MAX_COSIGNATURES {
+            fs::write(dir.join(format!("filler{i}")), b"{}").unwrap();
+        }
+        store_cosignature(db, "main", &c).unwrap();
+        let other = crate::signing::MlDsaSigner::from_seed_file(&{
+            let k = tmp.path().join("x.key");
+            crate::signing::generate_keypair_file(&k).unwrap();
+            k
+        })
+        .unwrap();
+        let err = store_cosignature(db, "main", &cosign(second, &other).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("already has"), "{err}");
     }
 }

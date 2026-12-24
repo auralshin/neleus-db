@@ -299,6 +299,11 @@ enum ErasureCommands {
         #[arg(long)]
         public_key: String,
     },
+    /// Accept only erasures signed by this public key from now on.
+    SetKey {
+        #[arg(long)]
+        public_key: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -880,9 +885,10 @@ fn main() -> Result<()> {
                 )?;
             }
             DbCommands::Gc { prune, grace_secs } => {
-                let db = Database::open(&db_path)?;
-                let stats =
-                    neleus_db::gc::gc(&db, prune, std::time::Duration::from_secs(grace_secs))?;
+                let engine = neleus_db::engine::Engine::open(&db_path)?;
+                let grace = std::time::Duration::from_secs(grace_secs);
+                let stats = neleus_db::gc::gc(engine.db(), prune, grace)?;
+                let (index_files, index_bytes) = engine.prune_index(prune, grace)?;
                 emit(
                     json_output,
                     serde_json::json!({
@@ -892,9 +898,12 @@ fn main() -> Result<()> {
                         "unreachable": stats.unreachable,
                         "reclaimed_bytes": stats.reclaimed_bytes,
                         "skipped_recent": stats.skipped_recent,
+                        "index_files": index_files,
+                        "index_bytes": index_bytes,
                     }),
                     &format!(
-                        "{} {} unreachable objects ({} bytes), {} reachable, {} protected by grace",
+                        "{} {} unreachable objects ({} bytes), {} reachable, {} protected by grace; \
+                         {index_files} unused index files ({index_bytes} bytes)",
                         if stats.pruned {
                             "pruned"
                         } else {
@@ -1826,19 +1835,19 @@ fn main() -> Result<()> {
                 )?;
             }
             ErasureCommands::Verify { public_key } => {
-                let mut checked = 0usize;
-                for e in neleus_db::events::read(&db_path)? {
-                    if e.kind != "erasure" {
-                        continue;
-                    }
-                    let record: neleus_db::erasure::ErasureRecord = serde_json::from_value(e.data)?;
-                    neleus_db::erasure::verify_record(&record, &public_key)?;
-                    checked += 1;
-                }
+                let checked = neleus_db::erasure::verify_all(&db_path, &public_key)?;
                 emit(
                     json_output,
                     serde_json::json!({"verified": true, "signed_records": checked}),
                     &format!("verified {checked} signed erasure record(s)"),
+                )?;
+            }
+            ErasureCommands::SetKey { public_key } => {
+                neleus_db::erasure::set_key(&Database::open(&db_path)?, &public_key)?;
+                emit(
+                    json_output,
+                    serde_json::json!({"status": "ok"}),
+                    "erasure key set; restart any running server",
                 )?;
             }
         },

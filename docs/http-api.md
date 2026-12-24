@@ -54,7 +54,7 @@ Tenant keys (`auth add-key --tenant acme`):
 ### Documents, commits, runs (writer)
 
 - `POST /v1/documents`: `{ head, source, text?, chunks?, chunk_size?, overlap?, metadata? }` -> `{ manifest, commit }`
-- `POST /v1/commits`: `{ head, message, manifests? }` -> `{ commit }`
+- `POST /v1/commits`: `{ head, message, manifests? }` -> `{ commit }`. Each hash in `manifests` must be a stored manifest.
 - `POST /v1/runs`: see below -> `{ manifest, commit }`
 
 `documents`: `chunk_size` default 512, minimum 64; `overlap` default
@@ -115,8 +115,11 @@ Tenant-key uploads are salted in the tenant namespace.
   that head's history.
 - Tenant keys cannot use `include_content`.
 
+`query` is at most 64 KiB.
+
 Signed searches: a key with a client key must send
 `{ request: "<search JSON with a nonce of 32+ chars>", signature: "<hex ML-DSA-65 over request>" }`.
+The request bytes are kept with the record, and erased with its query.
 `receipt` (`{ head, record, key_id, signature }`) is present when `serve` has
 `--sign-key`.
 
@@ -126,7 +129,7 @@ Signed searches: a key with a client key must send
 - `POST /v1/sessions/list` (reader): `{ head, session_id, at? }` -> `{ turns: [{ seq, role, created_at, expires_at, content }] }`
 - `POST /v1/checkpoints` (writer): `{ head }` -> `{ checkpoint }`
 - `POST /v1/checkpoints/witness` (reader): `{ head, since? }` -> `{ checkpoint, extension }` (hex CBOR: the latest checkpoint and proofs it extends `since`)
-- `POST /v1/checkpoints/cosign` (writer): `{ head, cosignature: { checkpoint, time, public_key, signature } }` -> `{ checkpoint }`
+- `POST /v1/checkpoints/cosign` (writer): `{ head, cosignature: { checkpoint, time, public_key, signature } }` -> `{ checkpoint }`. A checkpoint keeps at most 32 witness keys.
 
 `sessions/list` hides turns expired at `at` (default now).
 

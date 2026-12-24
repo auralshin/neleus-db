@@ -199,10 +199,11 @@ impl CommitStore {
         if !self.objects.exists(state_root) {
             return Err(anyhow!("state_root {} does not exist", state_root));
         }
+        // A commit or state node here breaks gc and chunk proofs on the head.
         for manifest in manifests {
-            if !self.objects.exists(*manifest) {
-                return Err(anyhow!("manifest {} does not exist", manifest));
-            }
+            self.objects
+                .get_typed_bytes(crate::manifest::MANIFEST_TAG, *manifest)
+                .map_err(|e| anyhow!("manifest {manifest} is not a stored manifest: {e}"))?;
         }
         Ok(())
     }
@@ -345,7 +346,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let (cs, state, _blobs) = stores(&tmp);
         let root = state.empty_root().unwrap();
-        let manifest_hash = state.set(root, b"manifest", b"ref").unwrap();
+        let objects = ObjectStore::new(tmp.path().join("objects"));
+        let manifest_hash = objects
+            .put_serialized(crate::manifest::MANIFEST_TAG, &"m")
+            .unwrap();
+        let not_a_manifest = state.set(root, b"k", b"v").unwrap();
+        assert!(
+            cs.create_commit(vec![], root, vec![not_a_manifest], "a".into(), "m".into())
+                .is_err()
+        );
         let c = cs
             .create_commit(
                 vec![],

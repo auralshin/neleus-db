@@ -39,10 +39,10 @@ const HEAD_SCHEMA_VERSION: u32 = 3;
 /// Merge a head's segment chain into one segment past this length.
 const MERGE_THRESHOLD: usize = 8;
 
-/// Cap on ancestry walks when looking for an indexed ancestor.
-const MAX_CHAIN_WALK: usize = 10_000;
 /// An erasure rebuild can hold the index lock this long.
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(600);
+/// Largest query text the server and MCP tool accept.
+pub const MAX_QUERY_BYTES: usize = 64 * 1024;
 
 /// RRF constant (standard value from the literature).
 const RRF_K: f32 = 60.0;
@@ -454,26 +454,17 @@ impl Engine {
         let mut chain = vec![commit]; // newest first
         let mut base_segments: Vec<Hash> = Vec::new();
         let mut cursor = commit;
-        let mut reached = false;
-        for _ in 0..MAX_CHAIN_WALK {
+        loop {
             let c = self.db.commit_store.get_commit(cursor)?;
             let Some(&parent) = c.parents.first() else {
-                reached = true;
                 break;
             };
             if let Some(set) = self.read_head(parent)? {
                 base_segments = set.as_ref().clone();
-                reached = true;
                 break;
             }
             chain.push(parent);
             cursor = parent;
-        }
-        if !reached {
-            return Err(anyhow!(
-                "commit {commit}: no indexed ancestor within {MAX_CHAIN_WALK} commits; \
-                 index an older commit first (search it with `at`)"
-            ));
         }
 
         // Manifests already covered by the base segments.
@@ -545,6 +536,55 @@ impl Engine {
         Ok(())
     }
 
+    /// Delete index files that no head's newest indexed commit uses and that
+    /// are older than `grace`. Returns (files, bytes); a dry run unless `prune`.
+    pub fn prune_index(&self, prune: bool, grace: Duration) -> Result<(usize, u64)> {
+        let _lock = self.lock_index(prune)?;
+        self.sync_erasure()?;
+        let mut keep: HashSet<String> = HashSet::new();
+        for (_, tip) in self.db.refs.list_heads()? {
+            let mut cursor = Some(tip);
+            while let Some(c) = cursor {
+                if let Some(set) = self.read_head(c)? {
+                    keep.insert(c.to_string());
+                    keep.extend(set.iter().map(Hash::to_string));
+                    break;
+                }
+                cursor = self.db.commit_store.get_commit(c)?.parents.first().copied();
+            }
+        }
+        let now = std::time::SystemTime::now();
+        let (mut files, mut bytes) = (0, 0);
+        // Heads before the segments they name.
+        for sub in ["heads", "segments"] {
+            let entries = match fs::read_dir(self.index_root.join(sub)) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let meta = entry.metadata()?;
+                let fresh = now
+                    .duration_since(meta.modified()?)
+                    .map_or(true, |age| age < grace);
+                if fresh || keep.contains(entry.file_name().to_string_lossy().as_ref()) {
+                    continue;
+                }
+                files += 1;
+                bytes += meta.len();
+                if prune {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        // Another process may hold a head whose segments just went.
+        if prune && files > 0 {
+            self.bump_epoch()?;
+        }
+        Ok((files, bytes))
+    }
+
     /// Tells every open engine, this one included, to drop its caches.
     fn bump_epoch(&self) -> Result<()> {
         let stamp = std::time::SystemTime::now()
@@ -599,7 +639,7 @@ impl Engine {
         match self.db.blob_store.get(hash) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) => {
-                if crate::erasure::covers(&self.db.root, hash)? {
+                if crate::erasure::covers(&self.db, hash)? {
                     Ok(None)
                 } else {
                     Err(e)
@@ -1423,6 +1463,47 @@ mod tests {
             .search_semantic_unrecorded(last, "document number 0", 20, &SearchFilter::default())
             .unwrap();
         assert!(!hits.is_empty());
+    }
+
+    #[test]
+    fn prune_keeps_what_the_tip_needs_and_old_commits_rebuild() {
+        let (tmp, db) = test_db();
+        let first = commit_doc(&db, "main", b"document number zero", None);
+        let mut last = first;
+        for i in 1..(MERGE_THRESHOLD + 3) {
+            last = commit_doc(&db, "main", format!("document number {i}").as_bytes(), None);
+        }
+        let engine = Engine::new(db);
+        let other = Engine::open(tmp.path().join("db")).unwrap();
+        let search = |e: &Engine, at| {
+            e.search_semantic_unrecorded(at, "zero", 5, &SearchFilter::default())
+                .unwrap()
+                .len()
+        };
+        assert_eq!(search(&engine, first), 1);
+        // Holds the old commit's segment list, not the segments.
+        other.ensure_indexed(first).unwrap();
+        assert_eq!(search(&engine, last), 1);
+        let count = |sub: &str| fs::read_dir(engine.index_root.join(sub)).unwrap().count();
+        let before = (count("heads"), count("segments"));
+
+        assert_eq!(
+            engine
+                .prune_index(true, Duration::from_secs(3600))
+                .unwrap()
+                .0,
+            0
+        );
+        let (files, _) = engine.prune_index(false, Duration::ZERO).unwrap();
+        assert_eq!((count("heads"), count("segments")), before);
+        assert_eq!(engine.prune_index(true, Duration::ZERO).unwrap().0, files);
+        let kept = engine.read_head(last).unwrap().unwrap().len();
+        assert_eq!((count("heads"), count("segments")), (1, kept));
+        assert_eq!(before.0 + before.1 - 1 - kept, files);
+
+        assert_eq!(search(&engine, last), 1);
+        // The other handle drops that list and rebuilds instead of failing.
+        assert_eq!(search(&other, first), 1);
     }
 
     #[test]

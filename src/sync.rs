@@ -34,8 +34,9 @@ pub struct MergeReport {
 }
 
 /// Merge a remote tree: copy missing blobs/objects, fast-forward heads,
-/// adopt checkpoint tips whose chain contains ours. states/wal/meta/index
-/// stay local.
+/// adopt checkpoint tips whose chain contains ours, and take the peer's event
+/// log, erasures and cosignatures. Refused when both sides hold search records
+/// or events the other lacks. states/wal/index and the rest of meta stay local.
 /// `gate` runs before each ref is adopted, with the head it belongs to.
 pub fn merge_tree(
     db: &Database,
@@ -124,6 +125,50 @@ pub fn merge_tree(
         remote_root.join("refs"),
         crate::wal::Wal::new(remote_root.join("wal")),
     );
+
+    // One side records searches and logs events; the other follows. Checked
+    // before any ref moves.
+    const RECREATE: &str = "a replica follows one primary and must not serve searches; \
+                            recreate it with `db init --replica-of <url>`";
+    for (name, theirs) in remote_refs.list_records()? {
+        if let Some(ours) = db.refs.record_get(&name)?
+            && !record_chain_contains(db, theirs, ours)?
+            && !record_chain_contains(db, ours, theirs)?
+        {
+            bail!("refusing to merge: head '{name}' has search records on both sides ({RECREATE})");
+        }
+    }
+    let events = crate::events::missing(&db.root, remote_root)
+        .map_err(|e| anyhow!("refusing to merge: {e} ({RECREATE})"))?;
+    let mut erased: Vec<Hash> = Vec::new();
+    for e in events.iter().filter(|e| e.kind == "erasure") {
+        let record: crate::erasure::ErasureRecord = serde_json::from_value(e.data.clone())?;
+        if let Some(key) = &db.config.erasure_key {
+            crate::erasure::verify_record(&record, key).map_err(|e| {
+                anyhow!("refusing to merge: the peer logged an erasure this database's erasure key did not sign: {e}")
+            })?;
+        }
+        erased.extend(
+            record
+                .blobs
+                .into_iter()
+                .filter(|b| db.blob_store.exists(*b)),
+        );
+    }
+    // Events before the checkpoints that pin them, and before any gate can
+    // log one of its own. A peer's erasure is carried out here too, or this
+    // side would keep what it erased.
+    if erased.is_empty() {
+        crate::events::extend(&db.root, &events)?;
+    } else {
+        let _maintenance = crate::lock::flock_exclusive(
+            db.root.join("meta").join("maintenance.lock"),
+            std::time::Duration::from_secs(30),
+        )?;
+        crate::engine::Engine::new(db.clone())
+            .erase_blobs(&erased, true, || crate::events::extend(&db.root, &events))?;
+    }
+
     for (name, remote_hash) in remote_refs.list_heads()? {
         // Every ref moves only from the value the decision was made on: a
         // local writer landing in between keeps its write and we skip.
@@ -195,6 +240,8 @@ pub fn merge_tree(
             report.refs_skipped.push(format!("checkpoint:{name}"));
         }
     }
+
+    crate::witness::adopt_cosignatures(db, remote_root)?;
 
     // Record chains: adopt the remote tip when our tip is in its prev chain.
     // Recorders hold `.audit.lock` across read-tip, build, set; so must this.
@@ -316,21 +363,24 @@ pub(crate) fn is_ancestor(
 }
 
 fn record_chain_contains(db: &Database, tip: Hash, needle: Hash) -> Result<bool> {
+    let record = |hash| {
+        db.manifest_store
+            .get_query_manifest(hash)
+            .with_context(|| format!("reading record {hash}"))
+    };
+    // `seq` bounds the walk: below the needle's, it cannot be there. A needle
+    // not held here (a pack's tip) is searched for along the whole chain.
+    let floor = record(needle).map_or(0, |qm| qm.seq);
     let mut cursor = Some(tip);
-    let mut steps = 0usize;
     while let Some(hash) = cursor {
         if hash == needle {
             return Ok(true);
         }
-        steps += 1;
-        if steps > MAX_ANCESTRY_WALK {
-            bail!("record chain walk exceeded {MAX_ANCESTRY_WALK}");
+        let qm = record(hash)?;
+        if qm.seq <= floor {
+            break;
         }
-        cursor = db
-            .manifest_store
-            .get_query_manifest(hash)
-            .with_context(|| format!("reading record {hash}"))?
-            .prev;
+        cursor = qm.prev;
     }
     Ok(false)
 }
@@ -405,6 +455,9 @@ pub fn clone_pack(path: &Path, pack_file: &Path) -> Result<MergeReport> {
             None => None,
         };
         Database::init_with_secret(path, key, encryption)?;
+        if let Some(erasure_key) = remote_cfg.get("erasure_key").and_then(|k| k.as_str()) {
+            crate::erasure::set_key(&Database::open(path)?, erasure_key)?;
+        }
         // A fresh replica has no policies yet.
         merge_tree(&Database::open(path)?, &staging, &|_| Ok(()))
     })();
@@ -510,6 +563,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::checkpoint::CheckpointStore;
 
     fn test_db(tmp: &TempDir, name: &str) -> Database {
         let root = tmp.path().join(name);
@@ -615,6 +669,118 @@ mod tests {
         let report = merge_pack_file(&b, &pack_path, &|_| Ok(())).unwrap();
         assert!(report.objects_added > 0);
         assert_eq!(b.refs.head_get("main").unwrap(), Some(c1));
+    }
+
+    #[test]
+    fn an_event_logged_by_the_gate_does_not_strand_the_peers_events() {
+        let tmp = TempDir::new().unwrap();
+        let (a, b) = (test_db(&tmp, "a"), test_db(&tmp, "b"));
+        let c1 = a.create_commit_at_head("main", "t", "c1", vec![]).unwrap();
+        crate::events::append(&a.root, "policy.violation", serde_json::json!({})).unwrap();
+
+        let gate = |_: &str| {
+            crate::events::append(&b.root, "policy.violation", serde_json::json!({}))?;
+            Ok(())
+        };
+        merge_tree(&b, &a.root, &gate).unwrap();
+        assert_eq!(b.refs.head_get("main").unwrap(), Some(c1));
+        assert_eq!(crate::events::read(&b.root).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_replica_follows_the_audit_trail_and_a_fork_is_refused() {
+        use crate::engine::{Engine, SearchFilter, SearchQuery};
+        use crate::manifest::{ChunkMetadata, ChunkingSpec};
+
+        let tmp = TempDir::new().unwrap();
+        let (a, b) = (test_db(&tmp, "a"), test_db(&tmp, "b"));
+        let primary = Engine::new(a.clone());
+        let meta = ChunkMetadata {
+            subject: Some("alice".into()),
+            ..Default::default()
+        };
+        let chunking = ChunkingSpec {
+            method: "fixed".into(),
+            chunk_size: 64,
+            overlap: 0,
+        };
+        let (doc, _) = primary
+            .put_document(
+                "main",
+                "kb",
+                b"alice has diabetes",
+                chunking,
+                Some(meta),
+                "t",
+            )
+            .unwrap();
+        let chunk = a.manifest_store.get_doc_manifest(doc).unwrap().chunks[0];
+        let search = |e: &Engine, query| {
+            let q = SearchQuery::Semantic(query);
+            e.search("main", None, q, 5, &SearchFilter::default(), None)
+                .unwrap()
+        };
+        search(&primary, "hiking");
+        crate::events::append(&a.root, "policy.violation", serde_json::json!({})).unwrap();
+        let cp = CheckpointStore::new(&a).create("main", None).unwrap();
+        let witness = crate::signing::MlDsaSigner::from_seed_file(&{
+            let k = tmp.path().join("w.key");
+            crate::signing::generate_keypair_file(&k).unwrap();
+            k
+        })
+        .unwrap();
+        let cosignature = crate::witness::cosign(cp, &witness).unwrap();
+        crate::witness::store_cosignature(&a, "main", &cosignature).unwrap();
+
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        assert_eq!(
+            b.refs.record_get("main").unwrap(),
+            a.refs.record_get("main").unwrap()
+        );
+        assert_eq!(
+            crate::events::tip(&b.root).unwrap(),
+            crate::events::tip(&a.root).unwrap()
+        );
+        CheckpointStore::new(&b)
+            .verify_chain("main", None, false)
+            .unwrap();
+        assert_eq!(crate::witness::cosignatures(&b, cp).unwrap().len(), 1);
+        assert!(b.blob_store.exists(chunk));
+
+        // An erasure on the primary is carried out on the replica.
+        let opts = crate::erasure::EraseOptions {
+            reason: "request",
+            requested_by: None,
+            signer: None,
+        };
+        crate::erasure::erase_subject(&primary, "alice", opts).unwrap();
+        search(&primary, "hiking");
+        // A pack ahead of us is reported, with its newest record not held here.
+        let pack = tmp.path().join("a.pack");
+        crate::pack::pack(&a.root, &pack, true).unwrap();
+        let ahead = pack_missing_history(&b, &pack).unwrap();
+        assert!(ahead.contains(&"records:main".to_string()), "{ahead:?}");
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        assert!(!b.blob_store.exists(chunk));
+        assert_eq!(
+            b.refs.record_get("main").unwrap(),
+            a.refs.record_get("main").unwrap()
+        );
+        // The primary taking the replica's tree is a no-op.
+        merge_tree(&a, &b.root, &|_| Ok(())).unwrap();
+
+        // A search on the replica forks the record log: nothing moves after it.
+        search(&Engine::new(b.clone()), "here");
+        search(&primary, "there");
+        a.create_commit_at_head("main", "agent", "later", vec![])
+            .unwrap();
+        let head = b.refs.head_get("main").unwrap();
+        let err = merge_tree(&b, &a.root, &|_| Ok(())).unwrap_err();
+        assert!(
+            err.to_string().contains("search records on both sides"),
+            "{err}"
+        );
+        assert_eq!(b.refs.head_get("main").unwrap(), head);
     }
 
     #[test]

@@ -182,6 +182,9 @@ fn call(engine: &Engine, head: &str, name: &str, args: &Value) -> Result<Value> 
     match name {
         "search" => {
             let query = text_arg(args, "query")?;
+            if query.len() > crate::engine::MAX_QUERY_BYTES {
+                bail!("'query' exceeds 64 KiB");
+            }
             let top_k = args.get("top_k").and_then(Value::as_u64).unwrap_or(5);
             let commit = match args.get("commit") {
                 None | Some(Value::Null) => None,

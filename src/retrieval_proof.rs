@@ -29,9 +29,6 @@ use crate::state::{StateOutcome, StateProof};
 
 pub const CHUNK_PROOF_SCHEMA_VERSION: u32 = 3;
 
-/// Cap on the ancestry walk while locating the introducing commit.
-const MAX_PROOF_WALK: usize = 10_000;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkProof {
     pub schema_version: u32,
@@ -106,9 +103,6 @@ pub fn prove_chunk(
         if !seen.insert(cursor) {
             continue;
         }
-        if seen.len() > MAX_PROOF_WALK {
-            break;
-        }
         let c = db.commit_store.get_commit(cursor)?;
         for &manifest_hash in &c.manifests {
             let manifest_bytes = db.manifest_store.raw_manifest_bytes(manifest_hash)?;
@@ -125,7 +119,7 @@ pub fn prove_chunk(
                 match db.blob_store.get_payload(chunk_hash) {
                     Ok(b) => Some(b),
                     // Erased + covered: emit a commitment-only proof.
-                    Err(_) if crate::erasure::covers(&db.root, chunk_hash)? => {
+                    Err(_) if crate::erasure::covers(db, chunk_hash)? => {
                         content_erased = true;
                         None
                     }
@@ -184,9 +178,6 @@ pub fn prove_chunk_anchored(
     let mut best: Option<(usize, usize)> = None; // (log index, position in path)
     let mut cursor = Some(cp.commit);
     while let Some(c) = cursor {
-        if path.len() >= MAX_PROOF_WALK {
-            return Err(anyhow!("anchor walk exceeded {MAX_PROOF_WALK} commits"));
-        }
         if let Some(&i) = index_of.get(&c) {
             best = Some((i, path.len()));
         }

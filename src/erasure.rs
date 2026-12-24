@@ -94,6 +94,11 @@ pub fn erase_subject(engine: &Engine, subject: &str, opts: EraseOptions) -> Resu
         record.signed_by = Some(signer.key_id());
         record.signature = Some(hex::encode(sig));
     }
+    // Before anything is shredded: `covers()` would not accept this record.
+    if let Some(key) = &db.config.erasure_key {
+        verify_record(&record, key)
+            .map_err(|e| anyhow!("this database needs erasures signed by its erasure key: {e}"))?;
+    }
     // Record before shredding and reindexing: a crash after the record leaves
     // blobs that `covers()` already treats as erased, never missing blobs with
     // no record; the rebuild relies on the same event to skip them.
@@ -125,19 +130,49 @@ impl ErasureRecord {
 
 /// True if some recorded erasure covers `hash` — i.e. the blob is legitimately
 /// gone, not tampered. Verifiers use this to accept a missing blob.
-pub fn covers(db_root: &Path, hash: Hash) -> Result<bool> {
+pub fn covers(db: &Database, hash: Hash) -> Result<bool> {
     let needle = hash.to_string();
-    for e in crate::events::read(db_root)? {
+    for e in crate::events::read(&db.root)? {
         if e.kind != "erasure" {
             continue;
         }
         if let Some(blobs) = e.data.get("blobs").and_then(|b| b.as_array())
             && blobs.iter().any(|h| h.as_str() == Some(needle.as_str()))
         {
-            return Ok(true);
+            let Some(key) = &db.config.erasure_key else {
+                return Ok(true);
+            };
+            if serde_json::from_value(e.data).is_ok_and(|r| verify_record(&r, key).is_ok()) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
+}
+
+/// Check every erasure record against `public_key_hex`; an unsigned one fails.
+pub fn verify_all(db_root: &Path, public_key_hex: &str) -> Result<usize> {
+    MlDsaVerifier::from_public_hex(public_key_hex)?;
+    let mut checked = 0;
+    for e in crate::events::read(db_root)? {
+        if e.kind == "erasure" {
+            verify_record(&serde_json::from_value(e.data)?, public_key_hex)?;
+            checked += 1;
+        }
+    }
+    Ok(checked)
+}
+
+/// Accept only erasures signed by `public_key_hex` from the next open on.
+/// Refused while an earlier erasure does not verify under it.
+pub fn set_key(db: &Database, public_key_hex: &str) -> Result<()> {
+    verify_all(&db.root, public_key_hex)?;
+    let mut config = db.config.clone();
+    config.erasure_key = Some(public_key_hex.to_string());
+    crate::atomic::write_atomic_private(
+        &db.root.join("meta").join("config.json"),
+        &serde_json::to_vec_pretty(&config)?,
+    )
 }
 
 /// Verify an erasure record's authorization signature against a known public key.
@@ -240,6 +275,7 @@ fn scan_subject_blobs(db: &Database, subject: &str) -> Result<Scan> {
                 &mut scan.foreign
             };
             dest.extend(qm.query_text.into_iter().chain(qm.query_embedding));
+            dest.extend(qm.request.map(|r| r.body));
             cursor = qm.prev;
         }
     }
@@ -320,6 +356,54 @@ mod tests {
     }
 
     #[test]
+    fn erasure_key_gates_erasures_and_what_counts_as_erased() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let key = |name: &str| {
+            let path = tmp.path().join(name);
+            let public = generate_keypair_file(&path).unwrap();
+            (MlDsaSigner::from_seed_file(&path).unwrap(), public)
+        };
+        let ((dpo, dpo_pub), (other, _)) = (key("dpo.key"), key("other.key"));
+        set_key(&Database::open(&root).unwrap(), &dpo_pub).unwrap();
+
+        let engine = Engine::open(&root).unwrap();
+        let db = engine.db();
+        let prompt = db.blob_store.put(b"prompt").unwrap();
+        let out = db.blob_store.put(b"alice output").unwrap();
+        let m = db
+            .manifest_store
+            .put_manifest(&run("alice", prompt, out))
+            .unwrap();
+        engine.commit("main", "t", "alice run", vec![m]).unwrap();
+        let erase = |signer| {
+            let opts = EraseOptions {
+                reason: "request",
+                requested_by: None,
+                signer,
+            };
+            erase_subject(&engine, "alice", opts)
+        };
+        assert!(erase(None).is_err());
+        assert!(erase(Some(&other)).is_err());
+        assert!(
+            db.blob_store.exists(out),
+            "a refused erasure shreds nothing"
+        );
+
+        // An unsigned line in the log does not explain a missing blob.
+        let forged = serde_json::json!({"blobs": [prompt.to_string()]});
+        crate::events::append(&db.root, "erasure", forged).unwrap();
+        assert!(!covers(db, prompt).unwrap());
+
+        erase(Some(&dpo)).unwrap();
+        assert!(!db.blob_store.exists(out));
+        assert!(covers(db, out).unwrap());
+        assert!(set_key(db, &key("late.key").1).is_err());
+    }
+
+    #[test]
     fn erase_shreds_unique_blobs_keeps_shared() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("db");
@@ -364,8 +448,8 @@ mod tests {
         assert!(db.blob_store.exists(b_out), "bob's output is untouched");
         assert!(rec.blobs.contains(&a_out));
         assert!(!rec.blobs.contains(&shared));
-        assert!(covers(&root, a_out).unwrap());
-        assert!(!covers(&root, shared).unwrap());
+        assert!(covers(db, a_out).unwrap());
+        assert!(!covers(db, shared).unwrap());
     }
 
     #[test]
@@ -510,7 +594,7 @@ mod tests {
             !engine.db().blob_store.exists(alice_chunk),
             "alice's chunk shredded"
         );
-        assert!(covers(&root, alice_chunk).unwrap());
+        assert!(covers(engine.db(), alice_chunk).unwrap());
         assert!(
             !engine.db().blob_store.exists(alice_q),
             "query that returned alice's chunk shredded"

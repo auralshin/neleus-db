@@ -124,9 +124,10 @@ maybe("ingest, search, prove, verify", async () => {
   assert.ok(res.audit_manifest);
 
   const proof = await c.prove(res.commit, res.hits[0].chunk);
-  const verdict = await c.verify(proof);
+  const verdict = await c.verify(proof, res.commit, res.hits[0].chunk);
   assert.equal(verdict.valid, true);
   assert.equal(verdict.anchor, "doc");
+  assert.equal((await c.verify(proof, res.commit, doc.commit)).valid, false);
 });
 
 maybe("signed searches return receipts that verify", async () => {
