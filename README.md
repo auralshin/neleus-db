@@ -1,92 +1,88 @@
-# neleus-db
+<div align="center">
 
-A local-first, content-addressed database for AI agent memory, written in Rust.
+<img src="docs/assets/logo.png" alt="Neleus DB logo" width="72">
 
-Every search an agent runs is recorded, and any result can be turned into a
-proof that someone else can check offline. You can show what an agent
-retrieved, from which version of the data, and that the history was not
-rewritten afterwards.
+# Neleus DB
 
-[Getting started](docs/getting-started.md) · [CLI](docs/cli.md) · [HTTP API](docs/http-api.md) · [Design](DESIGN.md) · [Benchmarks](BENCHMARKS.md)
+**Agent memory with receipts.**<br>
+See what your AI agent read before it answered, and prove it to anyone.
 
-## Features
+[![crates.io](https://img.shields.io/crates/v/neleus-db?style=flat-square&labelColor=091014&color=ffb547)](https://crates.io/crates/neleus-db)
+[![CI](https://img.shields.io/github/actions/workflow/status/auralshin/neleus-db/ci.yml?branch=main&style=flat-square&labelColor=091014&label=ci)](https://github.com/auralshin/neleus-db/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT_or_Apache--2.0-5ee6d6?style=flat-square&labelColor=091014)](#license)
 
-- Hybrid retrieval: BM25 and HNSW vectors, fused with reciprocal rank fusion,
-  with tenant, doc type, language, ACL, and validity-window filters.
-- Immutable history: blobs, manifests, state, and commits are BLAKE3-addressed
-  objects. Search any past commit with `--at`.
-- Recorded retrieval: every search appends to a hash-linked audit chain.
-- Offline proofs: state proofs, chunk proofs, and signed audit bundles, checked
-  by the standalone `neleus-verify` binary.
-- Checkpoint log: signed, append-only checkpoints over a head's history,
-  with optional witness cosignatures.
-- Post-quantum signatures: commits, checkpoints, bundles, and search receipts
-  are signed with ML-DSA-65 (FIPS 204).
-- HTTP server: `serve` with API keys, reader/writer/admin roles, tenant
-  isolation, and a bundled web console.
-- MCP server: `neleus-db mcp` gives MCP clients search, ingest, proofs,
-  session memory, and their own run history over stdio.
-- Run history: every model call and tool call an agent makes, from your code,
-  Claude Code hooks or an OpenTelemetry exporter. Query failures, repeats and
-  cost, compare two runs, and hand over a trace as one file that verifies
-  offline. See [docs/runs.md](docs/runs.md).
-- Policy engine: rules checked at write time, with a tamper-evident event log.
-- Also: session memory with TTL, subject erasure, encryption at rest,
-  replication (`db push` / `db pull`, to a peer or an S3 bucket).
+[Website](https://neleusdb.xyz) · [Getting started](docs/getting-started.md) · [Connect an agent](#connect-an-agent) · [Docs](docs/README.md)
 
-## Install
+</div>
+
+Neleus DB is a local database for AI agent memory, written in Rust. It stores
+documents, session memory, and run history, with keyword and vector search over
+documents. Every search is recorded in a tamper-evident log, and any result can be
+exported as a proof that verifies offline, without the database.
+
+## Quick start
 
 ```bash
-cargo install neleus-db      # installs neleus-db and neleus-verify
-```
-
-Or build from source with `cargo build --release`. See
-[getting started](docs/getting-started.md) for the web console build.
-
-## Usage
-
-```bash
+cargo install neleus-db
 neleus-db db init ./agent_db
 alias ndb='neleus-db --db ./agent_db'
 
-ndb manifest put-doc --source policy.md --file policy.md --chunk-size 512   # prints manifest hash
-ndb commit new --head main --author me --message "add policy" --manifest <manifest-hash>
-ndb search hybrid --head main --query "password reset"                       # recorded on main
+ndb manifest put-doc --source policy.md --file policy.md --chunk-size 512   # prints <manifest>
+ndb commit new --head main --author me --message "add policy" --manifest <manifest>
+ndb search hybrid --head main --query "refund approval"                     # prints <chunk>
 
-ndb proof chunk --head main --chunk <chunk-hash> --include-content --out hit.proof
-ndb proof verify-chunk hit.proof
-
-ndb serve --open     # HTTP API and console at http://127.0.0.1:7117/
+ndb proof chunk --head main --chunk <chunk> --include-content --out hit.proof
+ndb proof verify-chunk hit.proof                                            # VALID
 ```
 
-From Rust:
+`ndb serve --open` starts the HTTP API and web console at `http://127.0.0.1:7117/`.
 
-```rust
-use neleus_db::manifest::ChunkingSpec;
-use neleus_db::{Engine, SearchFilter, SearchQuery, verify_chunk_proof};
+## Connect an agent
 
-let engine = Engine::open("./agent_db")?;
-let spec = ChunkingSpec { method: "fixed".into(), chunk_size: 512, overlap: 64 };
-let (_, commit) = engine.put_document("main", "policy.md", &std::fs::read("policy.md")?, spec, None, "me")?;
-let q = SearchQuery::Hybrid { text: Some("password reset"), embedding: None };
-let hits = engine.search("main", None, q, 5, &SearchFilter::default(), None)?.hits;
-verify_chunk_proof(&engine.prove(commit, hits[0].chunk_hash, true)?)?;
+Any MCP client (Claude, Cursor, VS Code) can use the database directly; no
+server is needed. Config for Claude and Cursor:
+
+```json
+{ "mcpServers": { "neleus": { "command": "neleus-db", "args": ["--db", "/path/to/agent_db", "mcp"] } } }
 ```
 
-## SDKs
+| Tools | What the agent can do |
+|---|---|
+| `search`, `add_document` | Find and store knowledge |
+| `prove_chunk` | Export an offline proof of a result |
+| `session_append`, `session_list` | Keep conversation memory |
+| `runs_list`, `runs_stats`, `run_show`, `lesson_add` | Review its past runs and save lessons |
 
-In [`sdk/`](sdk): [`python-native`](sdk/python-native) (embedded, PyO3),
-[`python`](sdk/python) (HTTP, stdlib only), [`typescript`](sdk/typescript)
-(HTTP), and [`rust`](sdk/rust) (HTTP). See [INTEGRATION.md](INTEGRATION.md).
+Each `search` returns a `commit` and a `record` hash. Keep both with the answer
+to show later what it was based on.
 
-## Docs
+To record Claude Code sessions as runs, use `neleus-db --db ./agent_db hook install`.
 
-- [docs/](docs/README.md): getting started, concepts, CLI, HTTP API, policy, security
-- [DESIGN.md](DESIGN.md): data model, storage, recovery
-- [BENCHMARKS.md](BENCHMARKS.md): measured numbers
-- [CONTRIBUTING.md](CONTRIBUTING.md)
+## Choose an interface
+
+| You have | Use |
+|---|---|
+| An MCP client | [`neleus-db mcp`](docs/cli.md#mcp) |
+| A shell or script | [CLI](docs/cli.md); add `--json` for machine-readable output |
+| Python | [`python-native`](sdk/python-native) (embedded) or [`python`](sdk/python) (HTTP) |
+| TypeScript | [`typescript`](sdk/typescript) (HTTP) |
+| Rust | [`neleus-db` crate](https://docs.rs/neleus-db) (embedded) or [`rust`](sdk/rust) (HTTP) |
+| Any other language | [HTTP API](docs/http-api.md), [OpenAPI spec](docs/openapi.json) |
+| OpenTelemetry traces | [`POST /v1/traces`](docs/runs.md#opentelemetry) |
+
+## What you get
+
+- **Search:** BM25, HNSW vectors, or both, with tenant, ACL, and time filters.
+- **History:** content-addressed commits. Search any past version with `--at`.
+- **Proofs:** state, chunk, and audit-bundle proofs, checked by the standalone `neleus-verify`.
+- **Signatures:** post-quantum ML-DSA-65 on commits, checkpoints, and audit bundles.
+- **Control:** write-time policies, access roles, tenant isolation, erasure, and encryption at rest.
+- **Speed:** hybrid search over 10,000 chunks in 457 µs, or 1.08 ms recorded, with disk sync off. [Benchmarks](BENCHMARKS.md)
+
+## Learn more
+
+[Concepts](docs/concepts.md) · [Integration](INTEGRATION.md) · [Run history](docs/runs.md) · [Policies](docs/policy.md) · [Security](docs/security.md) · [Design](DESIGN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](https://neleusdb.xyz/llms.txt)
 
 ## License
 
-Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your
-option.
+[Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
