@@ -81,7 +81,7 @@ export function Overview({ conn, onStatus }: { conn: Conn; onStatus: (m: string,
       </div>
 
       <div className="metrics">
-        <Card num={totalRetr.toLocaleString()} label="Signed retrievals · 30d" note={`${anchored.length > 0 ? "100%" : "0%"} chain-verified`} />
+        <Card num={totalRetr.toLocaleString()} label="Recorded retrievals · 30d" note={`${anchored.length} of ${heads.length} heads anchored`} />
         <Card num={principals.size} label="Active principals" />
         <Card num={anchored.length} label="Chains anchored" />
         <Card

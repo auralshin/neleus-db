@@ -39,15 +39,18 @@ Enable with `"encryption": {"enabled": true, "algorithm": "aes-256-gcm"}` in
   ids), `meta/policy.json`, `meta/auth.json` (token hashes only), and
   `meta/config.json`, which holds the database `secret`. Head names (tenant
   names) appear in file paths. Use full-disk encryption if these matter.
-- `db reencrypt` re-encrypts everything under a new password
-  (`NELEUS_DB_NEW_ENCRYPTION_PASSWORD`).
+- `db reencrypt` re-encrypts blobs and objects under a new password
+  (`NELEUS_DB_NEW_ENCRYPTION_PASSWORD`) and drops the index, which the next
+  search rebuilds. Run it with the server stopped.
 - Keys and passwords are zeroized on drop; plaintext returned to callers is not.
 
 ## Transport
 
 `serve` has no TLS. It binds loopback by default. A non-loopback bind needs
 `--allow-remote` and configured keys (`--no-auth` is refused). Put a TLS proxy
-in front for any real network.
+in front for any real network. A proxy on the same host reaches `serve` as a
+loopback peer, so give the database an API key (or pass `--no-bootstrap`)
+first: the loopback bootstrap admin token exists only while there are no keys.
 
 ## Auth and tenancy
 

@@ -62,8 +62,9 @@ a function and has no built-in caller. With an embedder, chunks are cut in the
 SDK by characters (`chunk_size` 512, `overlap` 64 by default).
 
 Default port is 7117. With no argument, Python and TypeScript read
-`NELEUS_URL`. `serve` on loopback prints a ready connection string with a
-per-process bootstrap admin token. For durable keys:
+`NELEUS_URL`. `serve` on loopback, while the database has no API keys, prints
+a ready connection string with a per-process bootstrap admin token. For
+durable keys:
 `neleus-db --db ./db auth add-key --id app --role writer [--tenant acme]`.
 
 Errors are `{ error, code, hint }`. Branch on `code` (`policy_violation`,

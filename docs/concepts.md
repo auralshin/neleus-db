@@ -38,7 +38,7 @@ content without the secret.
   source of truth. Its encoding is fixed by golden tests.
 - **Serving**: `index/` (BM25, HNSW, metadata) and in-memory caches. Derived
   from canonical data and never hashed into any identity. Deleting `index/`
-  only costs a rebuild.
+  with the server stopped only costs a rebuild.
 
 Every query runs against a commit, so you get snapshot reads and can search
 any past commit of a head.

@@ -91,11 +91,12 @@ impl CasStore {
     /// object. The pack is visible to this handle immediately and to other
     /// handles opened afterwards — the same contract as `db repack`.
     pub fn put_many(&self, items: Vec<(Hash, Vec<u8>)>) -> Result<()> {
-        let packs = self.packs();
-        let mut fresh: Vec<(Hash, Vec<u8>)> = items
-            .into_iter()
-            .filter(|(h, _)| !packs.contains(*h) && !self.path_for(*h).exists())
-            .collect();
+        let mut fresh: Vec<(Hash, Vec<u8>)> = Vec::new();
+        for (hash, bytes) in items {
+            if !self.freshen(hash)? {
+                fresh.push((hash, bytes));
+            }
+        }
         fresh.sort_by_key(|a| a.0);
         fresh.dedup_by(|a, b| a.0 == b.0);
         if fresh.is_empty() {
@@ -141,6 +142,27 @@ impl CasStore {
         self.path_for(hash).exists() || self.packs().contains(hash)
     }
 
+    /// True if `hash` is already held; freshens it so GC's age check sees the
+    /// reuse. A vanished pack means another process rewrote packs; reload
+    /// before deciding.
+    fn freshen(&self, hash: Hash) -> Result<bool> {
+        let path = self.path_for(hash);
+        match touch(&path) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("freshening {}", path.display())),
+        }
+        if let Some(pack) = self.packs().pack_of(hash) {
+            match touch(&pack) {
+                Ok(()) => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.refresh_packs(),
+                Err(e) => return Err(e).with_context(|| format!("freshening {}", pack.display())),
+            }
+            return Ok(self.packs().contains(hash));
+        }
+        Ok(false)
+    }
+
     /// Write `bytes` under `hash`, treating the store as a content-addressed
     /// set. Publishes the temp file without replacing an existing one, so
     /// concurrent writers of the same hash converge on the first writer's
@@ -149,24 +171,10 @@ impl CasStore {
     /// the same plaintext hash). A plain `rename` would let the last writer
     /// overwrite, leaving non-deterministic ciphertext on disk.
     pub fn put_existing_hash(&self, hash: Hash, bytes: &[u8]) -> Result<()> {
+        if self.freshen(hash)? {
+            return Ok(());
+        }
         let path = self.path_for(hash);
-        // Already held: freshen it so GC's age check sees the reuse. A vanished
-        // pack means another process rewrote packs; reload before deciding.
-        match touch(&path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("freshening {}", path.display())),
-        }
-        if let Some(pack) = self.packs().pack_of(hash) {
-            match touch(&pack) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.refresh_packs(),
-                Err(e) => return Err(e).with_context(|| format!("freshening {}", pack.display())),
-            }
-            if self.packs().contains(hash) {
-                return Ok(());
-            }
-        }
         let parent = path
             .parent()
             .ok_or_else(|| anyhow!("invalid CAS path {}", path.display()))?;
@@ -386,6 +394,15 @@ mod tests {
             .set_modified(old)
             .unwrap();
         cas.put_existing_hash(h, b"reused").unwrap();
+        let age = fs::metadata(cas.path_for(h)).unwrap().modified().unwrap();
+        assert!(age > old + std::time::Duration::from_secs(3600));
+
+        // The bulk path freshens too.
+        fs::File::open(cas.path_for(h))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        cas.put_many(vec![(h, b"reused".to_vec())]).unwrap();
         let age = fs::metadata(cas.path_for(h)).unwrap().modified().unwrap();
         assert!(age > old + std::time::Duration::from_secs(3600));
     }

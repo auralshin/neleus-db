@@ -24,7 +24,7 @@ const USAGE: &str = "usage: neleus-verify <bundle> [--public-key <hex>] [--requi
 [--anchor <checkpoint>] [--receipts <jsonl>] [--client-key <hex>]... \
 [--witness <hex>... [--quorum <n>]] [--json]\n       \
 neleus-verify --receipt <json> --public-key <hex> [--json]\n       \
-neleus-verify --chunk-proof <cbor> [--public-key <hex>] [--json]";
+neleus-verify --chunk-proof <cbor> [--public-key <hex>] [--anchor <checkpoint>] [--json]";
 
 #[derive(Default)]
 struct Args {
@@ -87,7 +87,7 @@ fn main() -> ExitCode {
     }
 
     let outcome = if let Some(path) = &args.chunk_proof {
-        chunk_proof(path, args.public_key.as_deref())
+        chunk_proof(path, args.public_key.as_deref(), args.anchor.as_deref())
     } else if let Some(path) = &args.receipt {
         receipt(path, args.public_key.as_deref())
     } else if args.bundle.is_some() {
@@ -120,7 +120,11 @@ fn verifier(public_key: Option<&str>) -> Result<Option<MlDsaVerifier>> {
     public_key.map(MlDsaVerifier::from_public_hex).transpose()
 }
 
-fn chunk_proof(path: &PathBuf, public_key: Option<&str>) -> Result<(Value, String)> {
+fn chunk_proof(
+    path: &PathBuf,
+    public_key: Option<&str>,
+    anchor: Option<&str>,
+) -> Result<(Value, String)> {
     use base64::Engine as _;
     let raw = std::fs::read(path)?;
     let proof: neleus_db::ChunkProof = neleus_db::canonical::from_cbor(&raw)
@@ -134,6 +138,14 @@ fn chunk_proof(path: &PathBuf, public_key: Option<&str>) -> Result<(Value, Strin
         verifier(public_key)?.as_ref(),
     )?;
     let checkpoint = proof.anchor_checkpoint().map(|h| h.to_string());
+    if let Some(a) = anchor
+        && checkpoint.as_deref() != Some(a)
+    {
+        anyhow::bail!(
+            "proof is anchored in {}, not the given checkpoint {a}",
+            checkpoint.as_deref().unwrap_or("no checkpoint")
+        );
+    }
     Ok((
         json!({"valid": true, "anchor": kind, "checkpoint": checkpoint}),
         format!(
@@ -184,22 +196,30 @@ fn bundle(args: &Args) -> Result<(Value, String)> {
             a.parse().map_err(|e| anyhow!("invalid --anchor: {e}"))?,
         )?,
     };
-    let reconciled = match &args.receipts {
-        None => None,
-        Some(file) => {
-            let server = verifier(key)?.ok_or_else(|| anyhow!("--receipts needs --public-key"))?;
-            let receipts = std::fs::read_to_string(file)?
+    let reconciled = if args.receipts.is_none() && args.clients.is_empty() {
+        None
+    } else {
+        let server = verifier(key)?;
+        let receipts = match &args.receipts {
+            None => Vec::new(),
+            Some(_) if server.is_none() => anyhow::bail!("--receipts needs --public-key"),
+            Some(file) => std::fs::read_to_string(file)?
                 .lines()
                 .filter(|l| !l.trim().is_empty())
                 .map(serde_json::from_str)
-                .collect::<Result<Vec<Receipt>, _>>()?;
-            let clients = args
-                .clients
-                .iter()
-                .map(|c| MlDsaVerifier::from_public_hex(c))
-                .collect::<Result<Vec<_>>>()?;
-            Some(audit::reconcile(path, &receipts, &server, &clients)?)
-        }
+                .collect::<Result<Vec<Receipt>, _>>()?,
+        };
+        let clients = args
+            .clients
+            .iter()
+            .map(|c| MlDsaVerifier::from_public_hex(c))
+            .collect::<Result<Vec<_>>>()?;
+        Some(audit::reconcile(
+            path,
+            &receipts,
+            server.as_ref(),
+            &clients,
+        )?)
     };
 
     let witnessed = if args.witnesses.is_empty() && args.quorum.is_none() {

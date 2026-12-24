@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::{cleanup_orphan_temps, write_atomic};
+use crate::atomic::cleanup_orphan_temps;
 use crate::blob_store::BlobStore;
 use crate::clock::now_unix;
 use crate::commit::CommitStore;
@@ -203,7 +203,7 @@ impl Database {
         }
         if config_dirty {
             let bytes = serde_json::to_vec_pretty(&config)?;
-            write_atomic(&cfg_path, &bytes)?;
+            crate::atomic::write_atomic_private(&cfg_path, &bytes)?;
         }
 
         match config.durability.as_deref() {
@@ -508,6 +508,15 @@ impl Database {
             count += crate::packstore::rewrite_packs_mapping(&dir, &|hash, raw| {
                 reencrypt_bytes(raw, hash, &old_runtime, &new_runtime)
             })?;
+        }
+
+        // The index is ciphertext under the old key: drop it, the next search
+        // rebuilds it under the new one.
+        for sub in ["heads", "segments"] {
+            let dir = self.root.join("index").join(sub);
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
         }
 
         // Persist the config (algorithm/iterations unchanged; master_salt is
@@ -999,7 +1008,7 @@ mod tests {
             retention_min_secs: None,
             secret: "07".repeat(32),
         };
-        write_atomic(
+        crate::atomic::write_atomic(
             &path.join("meta").join("config.json"),
             &serde_json::to_vec_pretty(&cfg).unwrap(),
         )
@@ -1201,6 +1210,45 @@ mod tests {
         unsafe { std::env::set_var("NELEUS_DB_ENCRYPTION_PASSWORD", "new-strong-password") };
         let db = Database::open(&db_root).unwrap();
         assert_eq!(db.blob_store.get(h).unwrap(), b"secret-payload");
+    }
+
+    #[test]
+    fn search_works_after_rotation_and_the_config_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = encryption_test_lock();
+        let tmp = TempDir::new().unwrap();
+        let db_root = tmp.path().join("neleus_db");
+        let db = init_encrypted_db(&db_root, "old-password");
+        let mode = fs::metadata(db_root.join("meta").join("config.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let chunking = crate::manifest::ChunkingSpec {
+            method: "fixed".into(),
+            chunk_size: 64,
+            overlap: 0,
+        };
+        let filter = crate::engine::SearchFilter::default();
+        let engine = crate::engine::Engine::new(db);
+        let (_, commit) = engine
+            .put_document("main", "doc", b"rotate the needle", chunking, None, "t")
+            .unwrap();
+        let before = engine
+            .search_semantic_unrecorded(commit, "needle", 5, &filter)
+            .unwrap();
+        assert_eq!(before.len(), 1);
+        engine.db().rotate_encryption_key("new-password").unwrap();
+        drop(engine);
+
+        // SAFETY: serialized via `encryption_test_lock`.
+        unsafe { std::env::set_var("NELEUS_DB_ENCRYPTION_PASSWORD", "new-password") };
+        let engine = crate::engine::Engine::open(&db_root).unwrap();
+        let after = engine
+            .search_semantic_unrecorded(commit, "needle", 5, &filter)
+            .unwrap();
+        assert_eq!(after.len(), 1);
     }
 
     #[test]

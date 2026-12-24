@@ -127,7 +127,7 @@ hash is printed.
 
 - `erasure request --subject <id> [--reason request|ttl|account-closure] [--sign-key <seed>]`: Shred the subject's content; commit hashes stay intact.
 - `erasure list`: List erasure records.
-- `erasure verify --public-key <hex>`: Check signed erasure records.
+- `erasure verify --public-key <hex>`: Check every erasure record's signature; an unsigned record fails.
 
 Blobs are overwritten with zeros and unlinked; the overwrite is best-effort on
 copy-on-write filesystems and SSDs. Encryption at rest does not strengthen
@@ -160,7 +160,7 @@ database directly; no `serve` is needed. Client config:
 - `--addr <a>`: Bind address (default `127.0.0.1:7117`).
 - `--allow-remote`: Allow non-loopback binds; requires auth keys. Terminate TLS in front.
 - `--no-auth`: Disable auth (loopback only).
-- `--no-bootstrap`: Do not mint the loopback bootstrap admin token.
+- `--no-bootstrap`: Do not mint the loopback bootstrap admin token (minted only while no API key exists).
 - `--cors-origin <origin>`: Set `Access-Control-Allow-Origin`; `*` allows any.
 - `--open`: Open the console in a browser.
 - `--sign-key <seed>`: Sign audit bundles exported over HTTP and return a signed receipt with each search.
@@ -173,11 +173,13 @@ Routes: [http-api.md](http-api.md).
 neleus-verify <bundle> [--public-key <hex>] [--require-signature] [--anchor <checkpoint>]
               [--receipts <jsonl>] [--client-key <hex>]... [--witness <hex>... [--quorum <n>]] [--json]
 neleus-verify --receipt <json> --public-key <hex> [--json]
-neleus-verify --chunk-proof <file> [--public-key <hex>] [--json]
+neleus-verify --chunk-proof <file> [--public-key <hex>] [--anchor <checkpoint>] [--json]
 ```
 
 `--receipts` checks saved receipts against the bundle; `--client-key` checks
-signed requests by those clients. `--quorum` defaults to every `--witness`.
+signed requests by those clients, with or without receipts. `--quorum`
+defaults to every `--witness`. With `--chunk-proof`, `--anchor` requires the
+proof to be anchored in that checkpoint.
 
 Needs no database or network. Prints `VERIFIED: ...` and exits 0, or
 `INVALID: ...` and exits 1. The report includes `commits_signed` and

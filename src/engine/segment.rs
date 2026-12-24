@@ -542,7 +542,7 @@ impl IndexSegment {
         if top_k == 0 || self.chunks.is_empty() {
             return Vec::new();
         }
-        let terms = tokenize(query);
+        let terms = query_terms(query);
         if terms.is_empty() {
             return Vec::new();
         }
@@ -905,6 +905,15 @@ pub fn tokenize(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Query terms, each once: a repeat would count its df twice, which turns idf
+/// negative for a word most documents hold.
+pub fn query_terms(s: &str) -> Vec<String> {
+    let mut terms = tokenize(s);
+    let mut seen = std::collections::HashSet::new();
+    terms.retain(|t| seen.insert(t.clone()));
+    terms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,6 +1005,26 @@ mod tests {
         let hits = seg.bm25("rust systems", 5, &SearchFilter::default());
         assert_eq!(hits[0].doc, 0);
         assert!(hits[0].score > 0.0);
+    }
+
+    #[test]
+    fn repeated_query_word_scores_like_one() {
+        let seg = IndexSegment::build(
+            vec![],
+            vec![
+                chunk(0, "reset the password", None),
+                chunk(1, "reset the router", None),
+                chunk(2, "billing address", None),
+            ],
+        );
+        let filter = SearchFilter::default();
+        let once = seg.bm25("reset password", 5, &filter);
+        let twice = seg.bm25("reset reset password", 5, &filter);
+        assert_eq!(once.len(), 2);
+        assert_eq!(
+            once.iter().map(|h| (h.doc, h.score)).collect::<Vec<_>>(),
+            twice.iter().map(|h| (h.doc, h.score)).collect::<Vec<_>>()
+        );
     }
 
     #[test]

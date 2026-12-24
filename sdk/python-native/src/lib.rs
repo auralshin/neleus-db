@@ -119,6 +119,7 @@ impl Neleus {
     /// truncated `preview`; use this to get the bytes the agent actually saw.
     fn get_blob<'py>(&self, py: Python<'py>, hash: &str) -> PyResult<Bound<'py, PyBytes>> {
         let engine = self.engine.lock().map_err(err)?;
+        engine.sync_erasure().map_err(err)?;
         let bytes = engine.db().blob_store.get(parse_hash(hash)?).map_err(err)?;
         Ok(PyBytes::new_bound(py, &bytes))
     }

@@ -39,7 +39,7 @@ jobs:
           npm --prefix console run build
 
       - name: Test
-        run: cargo test
+        run: cargo test --locked
 
   build:
     needs: test
@@ -73,7 +73,7 @@ jobs:
 
       # An explicit target fails on a runner of another architecture instead of mislabeling.
       - name: Build
-        run: cargo build --release --bins --target "$TARGET"
+        run: cargo build --release --bins --locked --target "$TARGET"
 
       - name: Package
         run: |
@@ -139,4 +139,4 @@ jobs:
       - name: Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --allow-dirty
+        run: cargo publish --locked --allow-dirty

@@ -11,16 +11,19 @@ neleus-db --db ./db serve --addr 127.0.0.1:7117
 
 - Binds loopback by default. Non-loopback needs `--allow-remote` and minted
   keys. No in-process TLS; terminate TLS in a reverse proxy.
-- Auth is required unless `--no-auth` (loopback only).
+- Auth is required unless `--no-auth` (loopback only; requests must name a
+  loopback `Host`, and a browser `Origin` must be local or the `--cors-origin`).
 - `--cors-origin <origin>` enables CORS; preflight skips auth.
 - Limits: headers 64 KiB (sent within 30 s), JSON body 8 MiB, pack upload
   4 GiB, `top_k` at most 1000, 256 connections.
 
 ## Console
 
-Non-`/v1/*` GETs serve the embedded console. On loopback the server injects a
-per-process bootstrap admin token, accepted only from loopback peers
-(`--no-bootstrap` disables it). Builds without assets serve a "not bundled"
+Non-`/v1/*` GETs serve the embedded console. On loopback, while the database
+has no API keys, the server injects a per-process bootstrap admin token,
+accepted only from loopback peers (`--no-bootstrap` disables it). A proxy on
+the same host makes every client a loopback peer: add a key or pass
+`--no-bootstrap` before exposing one. Builds without assets serve a "not bundled"
 note at `/`.
 
 ## Auth
