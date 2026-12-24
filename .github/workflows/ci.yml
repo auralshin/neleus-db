@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 # One run per branch; a newer push cancels the older run.
 concurrency:
@@ -38,21 +39,43 @@ jobs:
         run: cargo fmt --check
 
       # First: build.rs embeds console/dist into every build, tests included.
-      - name: Console
-        run: |
-          npm --prefix console ci
-          npm --prefix console run build
+      - name: Console install
+        run: npm --prefix console ci
 
-      - name: Test
+      - name: Console build
+        run: |
+          set -eu
+          npm --prefix console run build
+          test -s console/dist/index.html
+
+      # Compile separately from execution so logs report both durations.
+      - name: Rust compile
+        run: cargo test --locked --no-run
+
+      - name: Rust test
         run: cargo test --locked
 
-      - name: Build
-        run: cargo build --release --locked
+      # Push to main and manual workflow_dispatch run the full release build.
+      - name: Release build
+        if: github.event_name != 'pull_request'
+        run: cargo build --release --locked --bins
 
-      # After Build: the TS suite spawns target/release/neleus-db.
-      - name: SDKs
+      - name: Rust SDK
+        run: cargo test --manifest-path sdk/rust/Cargo.toml
+
+      - name: Python native SDK
+        run: cargo check --manifest-path sdk/python-native/Cargo.toml
+
+      - name: TypeScript SDK
         run: |
-          cargo test --manifest-path sdk/rust/Cargo.toml
-          cargo check --manifest-path sdk/python-native/Cargo.toml
+          set -eu
+          profile=debug
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            profile=release
+          fi
+          export NELEUS_BIN="$GITHUB_WORKSPACE/target/$profile/neleus-db"
+          export NELEUS_VERIFY="$GITHUB_WORKSPACE/target/$profile/neleus-verify"
+          test -x "$NELEUS_BIN"
+          test -x "$NELEUS_VERIFY"
           npm --prefix sdk/typescript ci
           npm --prefix sdk/typescript test
