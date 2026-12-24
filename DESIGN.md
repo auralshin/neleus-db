@@ -6,7 +6,8 @@
   checkpoints, and retrieval records. Immutable, content-addressed, hashed into
   identity.
 - **Serving**: retrieval indexes under `index/` (`engine::Engine`). Derived
-  and rebuildable; deleting `index/` costs warm-up time, not data.
+  and rebuildable; deleting `index/` with no process on the database costs
+  warm-up time, not data.
 
 ## On-disk layout
 
@@ -177,7 +178,8 @@ A server with a signing key returns a receipt with each search: the record's
 bytes and the head, signed. A client keeps its receipts and later checks them
 against a bundle (`neleus-verify --receipts`); a record missing from the
 bundle, or different from the receipt, fails. API keys with a client public
-key must sign each search request, so the record also proves who asked.
+key must sign each search request; the record keeps that signature and the
+request's µ.
 
 A witness (`neleus-db witness`) fetches a head's latest checkpoint, checks it
 extends the one it cosigned last in both logs, and posts a cosignature.
@@ -203,8 +205,9 @@ overwritten and deleted; encryption does not add a crypto-shred, because
 per-blob keys derive from the master key. Manifests, commits, and
 checkpoints stay, so the chain still verifies. A signed `ErasureRecord` in the
 event log marks the deletion as authorized rather than tampering. A chunk proof
-for erased content sets `content_erased` and carries no bytes. Heads whose
-index used a shredded blob are reindexed.
+for erased content sets `content_erased` and carries no bytes. If a shredded
+blob fed the index, the index is deleted before the shred and every head is
+rebuilt after it.
 
 ## Retrieval engine
 

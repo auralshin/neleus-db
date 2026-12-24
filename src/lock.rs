@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 
-/// Exclusive advisory lock via flock(2): ~3 cheap syscalls per acquisition
+/// Advisory lock via flock(2): ~3 cheap syscalls per acquisition
 /// (open, flock, close-on-drop), and the kernel releases it on process death
 /// *and* across a reboot.
 ///

@@ -120,9 +120,12 @@ pub fn start(mut engine: Engine, config: ServerConfig) -> Result<ServerHandle> {
     let loopback = addr.ip().is_loopback();
 
     // Per-process bootstrap admin token: only minted on a loopback bind with
-    // auth on, only honored for loopback peers, never persisted. Lets a fresh
-    // db serve a working console with zero key setup.
-    let bootstrap_token = if !config.no_auth && config.bootstrap && loopback {
+    // auth on and no API keys, only honored for loopback peers, never
+    // persisted. Lets a fresh db serve a working console with zero key setup.
+    // A same-host proxy makes every client a loopback peer, so a db with keys
+    // never gets one.
+    let keyless = !config.no_auth && AuthRegistry::load(&engine.db().root)?.is_empty();
+    let bootstrap_token = if keyless && config.bootstrap && loopback {
         Some(format!(
             "nlk_{}",
             hex::encode(crate::encryption::utils::random_bytes(32)?)
@@ -150,8 +153,7 @@ pub fn start(mut engine: Engine, config: ServerConfig) -> Result<ServerHandle> {
     let auth_root = if config.no_auth {
         None
     } else {
-        let registry = AuthRegistry::load(&engine.db().root)?;
-        if registry.is_empty() && bootstrap_token.is_none() {
+        if keyless && bootstrap_token.is_none() {
             bail!(
                 "no API keys configured (meta/auth.json). Mint one with \
                  `neleus-db auth add-key --id <name> --role <role>`, serve on \
@@ -524,6 +526,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     let mut bearer: Option<String> = None;
     let mut accepts_zstd = false;
     let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
     for line in lines {
         let Some((k, v)) = line.split_once(':') else {
             continue;
@@ -531,6 +534,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
         let v = v.trim();
         match k.to_ascii_lowercase().as_str() {
             "host" => host = Some(v.to_string()),
+            "origin" => origin = Some(v.to_string()),
             "content-length" => content_length = v.parse().unwrap_or(0),
             "authorization" => {
                 bearer = v
@@ -552,6 +556,25 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
         };
     }
 
+    // Without auth, any page the user visits could drive us: require a local
+    // Host (DNS rebinding) and, from a browser, a local or allowed Origin.
+    if state.auth_root.is_none() {
+        let origin_ok = origin.as_deref().is_none_or(|o| {
+            state
+                .cors_origin
+                .as_deref()
+                .is_some_and(|c| c == "*" || c == o)
+                || host_is_local(o.split_once("://").map(|(_, h)| h))
+        });
+        if !host_is_local(host.as_deref()) || !origin_ok {
+            return respond(
+                &stream,
+                403,
+                &err_json(403, "forbidden: not a local origin"),
+            );
+        }
+    }
+
     // Console assets are public — the browser fetches them before it has any
     // token — so they are served ahead of the auth gate. The API (`/v1/*`)
     // never takes this path and stays authenticated.
@@ -563,10 +586,16 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     let local_origin = loopback_peer && host_is_local(host.as_deref());
 
     if method == "GET" && !path.starts_with("/v1/") {
-        let bootstrap = if local_origin {
-            state.bootstrap_token.as_deref()
-        } else {
-            None
+        // Same rule as the auth gate: the token is dead once a key exists.
+        let keyless = || {
+            state
+                .auth_root
+                .as_deref()
+                .is_some_and(|root| AuthRegistry::load(root).is_ok_and(|r| r.is_empty()))
+        };
+        let bootstrap = match state.bootstrap_token.as_deref() {
+            Some(token) if local_origin && keyless() => Some(token),
+            _ => None,
         };
         if let Some(res) = serve_console(&path, bootstrap, accepts_zstd) {
             return Ok(respond_static(&stream, &res)?);
@@ -583,7 +612,8 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
         }
     }
 
-    let body_cap = if path == "/v1/pack" {
+    let pack_upload = method == "POST" && path == "/v1/pack";
+    let body_cap = if pack_upload {
         MAX_PACK_BODY
     } else {
         MAX_JSON_BODY
@@ -606,12 +636,17 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
             match bearer.as_deref().and_then(|t| registry.authenticate(t)) {
                 Some(p) => Some(p),
                 None => match (&state.bootstrap_token, local_origin) {
-                    (Some(bt), true) if bearer_matches(bearer.as_deref(), bt) => Some(Principal {
-                        key_id: "bootstrap".into(),
-                        role: Role::Admin,
-                        tenant: None,
-                        client_key: None,
-                    }),
+                    // Dead once a key exists: keys can be added while we run.
+                    (Some(bt), true)
+                        if registry.is_empty() && bearer_matches(bearer.as_deref(), bt) =>
+                    {
+                        Some(Principal {
+                            key_id: "bootstrap".into(),
+                            role: Role::Admin,
+                            tenant: None,
+                            client_key: None,
+                        })
+                    }
                     _ => {
                         return respond(
                             &stream,
@@ -630,7 +665,22 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(600)))?;
     let mut body = Vec::new();
     let mut staged: Option<StagedUpload> = None;
-    let short_body = if method == "POST" && path == "/v1/pack" {
+    // Same gate as the route: only an untenanted admin may make us stage 4 GiB.
+    if pack_upload
+        && principal
+            .as_ref()
+            .is_some_and(|p| !p.allows(Role::Admin) || p.tenant.is_some())
+    {
+        return respond(
+            &stream,
+            403,
+            &err_json(
+                403,
+                "forbidden: pack upload requires an untenanted Admin key",
+            ),
+        );
+    }
+    let short_body = if pack_upload {
         // A pack upload is up to 4 GiB and its only consumer reads it back from
         // a file, so buffering it in memory first is pure overhead. Stream it.
         // Inside the root: beside it, it sits outside the encryption boundary.
@@ -2575,16 +2625,24 @@ mod tests {
         let db = Database::open(&root).unwrap();
         let first = tmp.path().join("first.nelaudit");
         crate::audit::export(&db, "main", 0, u64::MAX, &first, None).unwrap();
+        // Client signatures are checked with no receipts and no server key.
         let report =
-            crate::audit::reconcile(&first, std::slice::from_ref(&receipt), &server, &[client])
-                .unwrap();
+            crate::audit::reconcile(&first, &[], None, std::slice::from_ref(&client)).unwrap();
+        assert_eq!(report.requests_verified, 1);
+        let report = crate::audit::reconcile(
+            &first,
+            std::slice::from_ref(&receipt),
+            Some(&server),
+            &[client],
+        )
+        .unwrap();
         assert_eq!((report.not_covered, report.requests_verified), (0, 1));
 
         // A replayed envelope is served, but its receipt convicts any bundle
         // that omits it, and a bundle that carries it shows the replay.
         let replay: crate::audit::Receipt =
             serde_json::from_value(search(&envelope).unwrap()["receipt"].clone()).unwrap();
-        let err = crate::audit::reconcile(&first, &[receipt, replay], &server, &[])
+        let err = crate::audit::reconcile(&first, &[receipt, replay], Some(&server), &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("dropped a record"), "{err}");
@@ -2831,6 +2889,82 @@ mod tests {
                 "served index.html must inject the bootstrap token on loopback"
             );
         }
+        handle.shutdown();
+    }
+
+    #[test]
+    fn bootstrap_token_dies_with_the_first_key() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let config = || ServerConfig {
+            addr: "127.0.0.1:0".into(),
+            ..ServerConfig::default()
+        };
+        let handle = start(Engine::open(&root).unwrap(), config()).unwrap();
+        let url = format!("http://{}", handle.addr);
+        let token = handle.bootstrap_token.clone().unwrap();
+        http_request(&url, "GET", "/v1/refs", Some(&token), &[], None).unwrap();
+
+        add_key(&root, "k", Role::Admin, None).unwrap();
+        assert!(http_request(&url, "GET", "/v1/refs", Some(&token), &[], None).is_err());
+        if !console_assets::ASSETS.is_empty() {
+            let html = http_request(&url, "GET", "/", None, &[], None).unwrap();
+            assert!(!String::from_utf8_lossy(&html).contains(&token));
+        }
+        handle.shutdown();
+
+        let handle = start(Engine::open(&root).unwrap(), config()).unwrap();
+        assert!(handle.bootstrap_token.is_none());
+        handle.shutdown();
+    }
+
+    #[test]
+    fn no_auth_refuses_a_foreign_origin() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let handle = start(
+            Engine::open(&root).unwrap(),
+            ServerConfig {
+                addr: "127.0.0.1:0".into(),
+                no_auth: true,
+                ..ServerConfig::default()
+            },
+        )
+        .unwrap();
+        let url = format!("http://{}", handle.addr);
+        let get =
+            |origin: &str| http_request(&url, "GET", "/v1/refs", None, &[("origin", origin)], None);
+        assert!(get("http://evil.example").is_err());
+        assert!(get("null").is_err());
+        get(&url).unwrap();
+        http_request(&url, "GET", "/v1/refs", None, &[], None).unwrap();
+        handle.shutdown();
+    }
+
+    #[test]
+    fn pack_body_cap_needs_an_admin_upload() {
+        use std::io::{Read, Write};
+        let tmp = TempDir::new().unwrap();
+        let (handle, _url, _admin) = start_server(&tmp, false);
+        let reader = add_key(&tmp.path().join("db"), "r", Role::Reader, None).unwrap();
+        // Declares a body over the JSON cap and never sends it.
+        let status = |method: &str| {
+            let mut s = TcpStream::connect(handle.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            write!(
+                s,
+                "{method} /v1/pack HTTP/1.1\r\nhost: localhost\r\n\
+                 authorization: Bearer {reader}\r\ncontent-length: 9000000\r\n\r\n"
+            )
+            .unwrap();
+            let mut head = [0u8; 12];
+            s.read_exact(&mut head).unwrap();
+            String::from_utf8_lossy(&head).into_owned()
+        };
+        assert_eq!(status("POST"), "HTTP/1.1 403");
+        assert_eq!(status("GET"), "HTTP/1.1 413");
         handle.shutdown();
     }
 

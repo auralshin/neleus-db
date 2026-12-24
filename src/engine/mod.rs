@@ -412,8 +412,9 @@ impl Engine {
         }
     }
 
-    /// Drop every cache that can hold content if anyone has erased since last call.
-    pub(crate) fn sync_erasure(&self) -> Result<()> {
+    /// Drop every cache that can hold content if anyone has erased since last
+    /// call. Long-lived callers that read blobs directly call this first.
+    pub fn sync_erasure(&self) -> Result<()> {
         let path = self.index_root.join("epoch");
         let epoch = match fs::read(&path) {
             Ok(epoch) => epoch,
@@ -512,29 +513,45 @@ impl Engine {
     }
 
     /// Shred erased blobs and, if any fed the index, rebuild every head so the
-    /// derived copies of their text and vectors go too.
-    pub(crate) fn erase_blobs(&self, blobs: &[Hash], reindex: bool) -> Result<()> {
+    /// derived copies of their text and vectors go too. `record` logs the
+    /// erasure once the index lock is held, so a lock timeout logs nothing.
+    pub(crate) fn erase_blobs(
+        &self,
+        blobs: &[Hash],
+        reindex: bool,
+        record: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let _lock = self.lock_index(true)?;
+        record()?;
+        // Index first, heads before the segments they name: a kill from here
+        // on leaves no index built from these blobs, in memory or on disk.
+        self.bump_epoch()?;
+        if reindex {
+            for sub in ["heads", "segments"] {
+                let dir = self.index_root.join(sub);
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir)?;
+                }
+            }
+        }
         self.db.blob_store.shred(blobs, true)?;
-        // Tells other open engines to drop their caches.
+        // Again: a read since the first bump may have cached a blob now shredded.
+        self.bump_epoch()?;
+        if reindex {
+            for (_, tip) in self.db.refs.list_heads()? {
+                self.ensure_indexed_locked(tip)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells every open engine, this one included, to drop its caches.
+    fn bump_epoch(&self) -> Result<()> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         crate::atomic::write_atomic(&self.index_root.join("epoch"), &stamp.to_le_bytes())?;
-        self.sync_erasure()?;
-        if !reindex {
-            return Ok(());
-        }
-        for sub in ["segments", "heads"] {
-            let dir = self.index_root.join(sub);
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir)?;
-            }
-        }
-        for (_, tip) in self.db.refs.list_heads()? {
-            self.ensure_indexed_locked(tip)?;
-        }
-        Ok(())
+        self.sync_erasure()
     }
 
     /// Compact a chain into one segment; newest entry wins per chunk hash.
@@ -832,7 +849,7 @@ impl Engine {
         // the base it was appended to.
         let stats = segment::CorpusStats::gather(
             segments.iter().map(|s| s.as_ref()),
-            &segment::tokenize(query),
+            &segment::query_terms(query),
             filter,
         );
         let per_segment = segments

@@ -248,7 +248,7 @@ pub struct ReconcileReport {
 pub fn reconcile(
     bundle: &Path,
     receipts: &[Receipt],
-    server: &MlDsaVerifier,
+    server: Option<&MlDsaVerifier>,
     clients: &[MlDsaVerifier],
 ) -> Result<ReconcileReport> {
     let (entries, _, _) = read_bundle(bundle)?;
@@ -264,6 +264,7 @@ pub fn reconcile(
         requests_unverified: 0,
     };
     for r in receipts {
+        let server = server.ok_or_else(|| anyhow!("receipts need the server's public key"))?;
         let (record, qm) = verify_receipt(r, server)?;
         if r.head != meta.head || qm.executed_at < meta.from || qm.executed_at > meta.to {
             report.not_covered += 1;
@@ -1260,6 +1261,14 @@ fn verify_inner(
                 "anchor {a} is not a prefix of the bundle's checkpoint log: history was rewritten"
             );
         }
+        // The checkpoint log only orders checkpoints; the commits they pin
+        // must also sit on the exported line.
+        if !reachable.contains(&acp.commit.to_string()) {
+            bail!(
+                "anchor {a} pins commit {} outside the exported history: history was rewritten",
+                acp.commit
+            );
+        }
         check_checkpoint(&a.to_string(), &acp, "anchor_inclusion")?;
         if let Some(anchor_pin) = pinned_log(&a.to_string(), &acp)? {
             let extends = match tip_pin {
@@ -1463,6 +1472,29 @@ mod tests {
         }
         // Records never touch data history, so chunk proofs stay O(writes).
         assert_eq!(db.refs.head_get(&head).unwrap(), Some(commit));
+    }
+
+    #[test]
+    fn anchored_bundle_rejects_a_rewritten_commit_line() {
+        let (tmp, db, head) = db_with_audited_queries();
+        let store = CheckpointStore::new(&db);
+        let base = db.refs.head_get(&head).unwrap().unwrap();
+        db.create_commit_at_head(&head, "t", "kept", vec![])
+            .unwrap();
+        let anchor = store.create(&head, None).unwrap();
+        // Reset below the anchor's commit and grow another line.
+        db.refs.head_set(&head, base).unwrap();
+        db.create_commit_at_head(&head, "t", "replacement", vec![])
+            .unwrap();
+        store.create(&head, None).unwrap();
+
+        let out = tmp.path().join("rewritten.nelaudit");
+        export_anchored(&db, &head, 0, u64::MAX, &out, None, anchor).unwrap();
+        let err = verify_bundle_anchored(&out, None, false, anchor).unwrap_err();
+        assert!(
+            err.to_string().contains("outside the exported history"),
+            "{err}"
+        );
     }
 
     #[test]

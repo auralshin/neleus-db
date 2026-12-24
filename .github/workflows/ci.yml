@@ -44,10 +44,10 @@ jobs:
           npm --prefix console run build
 
       - name: Test
-        run: cargo test
+        run: cargo test --locked
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked
 
       # After Build: the TS suite spawns target/release/neleus-db.
       - name: SDKs

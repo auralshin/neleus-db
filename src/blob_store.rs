@@ -23,6 +23,9 @@ const SALT_CONTEXT: &str = "neleus-db blob salt";
 struct BlobCache {
     map: HashMap<Hash, Arc<Vec<u8>>>,
     bytes: usize,
+    /// Bumped by every erasure, so a read that began before one cannot put
+    /// its plaintext back.
+    generation: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -144,25 +147,25 @@ impl BlobStore {
 
     /// Cached read; first access pays disk + decrypt, rest are map lookups.
     pub fn get_arc(&self, hash: Hash) -> Result<Arc<Vec<u8>>> {
-        if let Some(bytes) = self
-            .cache
-            .read()
-            .expect("blob cache poisoned")
-            .map
-            .get(&hash)
-        {
-            return Ok(Arc::clone(bytes));
-        }
+        let generation = {
+            let cache = self.cache.read().expect("blob cache poisoned");
+            if let Some(bytes) = cache.map.get(&hash) {
+                return Ok(Arc::clone(bytes));
+            }
+            cache.generation
+        };
         let payload = self.read_payload(hash, self.verify_on_read)?;
         let bytes = Arc::new(payload[SALT_LEN..].to_vec());
         if bytes.len() <= BLOB_CACHE_MAX_ENTRY {
             let mut cache = self.cache.write().expect("blob cache poisoned");
-            if cache.bytes + bytes.len() > BLOB_CACHE_BUDGET_BYTES {
-                cache.map.clear();
-                cache.bytes = 0;
+            if cache.generation == generation {
+                if cache.bytes + bytes.len() > BLOB_CACHE_BUDGET_BYTES {
+                    cache.map.clear();
+                    cache.bytes = 0;
+                }
+                cache.bytes += bytes.len();
+                cache.map.insert(hash, Arc::clone(&bytes));
             }
-            cache.bytes += bytes.len();
-            cache.map.insert(hash, Arc::clone(&bytes));
         }
         Ok(bytes)
     }
@@ -198,7 +201,12 @@ impl BlobStore {
 
     /// Drop cached plaintext and pack indexes after another process shredded.
     pub(crate) fn forget(&self) {
-        *self.cache.write().expect("blob cache poisoned") = BlobCache::default();
+        {
+            let mut cache = self.cache.write().expect("blob cache poisoned");
+            cache.map.clear();
+            cache.bytes = 0;
+            cache.generation += 1;
+        }
         self.cas.refresh_packs();
     }
 
@@ -216,6 +224,7 @@ impl BlobStore {
     pub fn shred(&self, hashes: &[Hash], physical: bool) -> Result<()> {
         {
             let mut cache = self.cache.write().expect("blob cache poisoned");
+            cache.generation += 1;
             for h in hashes {
                 if let Some(b) = cache.map.remove(h) {
                     cache.bytes = cache.bytes.saturating_sub(b.len());

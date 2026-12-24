@@ -97,8 +97,10 @@ pub fn erase_subject(engine: &Engine, subject: &str, opts: EraseOptions) -> Resu
     // Record before shredding and reindexing: a crash after the record leaves
     // blobs that `covers()` already treats as erased, never missing blobs with
     // no record; the rebuild relies on the same event to skip them.
-    crate::events::append(&db.root, "erasure", serde_json::to_value(&record)?)?;
-    engine.erase_blobs(&blobs, touched_index)?;
+    let event = serde_json::to_value(&record)?;
+    engine.erase_blobs(&blobs, touched_index, || {
+        crate::events::append(&db.root, "erasure", event).map(|_| ())
+    })?;
     Ok(record)
 }
 

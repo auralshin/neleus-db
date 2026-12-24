@@ -69,6 +69,14 @@ fn cli_command_dispatch_end_to_end() {
     // event log: the erasure appended an event; the chain verifies.
     ok(&["--db", dbs, "events", "list"]);
     ok(&["--db", dbs, "events", "verify"]);
+
+    // An unsigned erasure record fails verification.
+    ok(&["--db", dbs, "erasure", "request", "--subject", "u-2"]);
+    let out = Command::new(bin())
+        .args(["--db", dbs, "erasure", "verify", "--public-key", &pubhex])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "unsigned erasure record must fail");
 }
 
 fn json_str(out: &Output, key: &str) -> String {
@@ -162,6 +170,21 @@ fn cli_pipeline_ingest_search_prove_audit() {
         "verify-chunk",
         proof.to_str().unwrap(),
     ]);
+
+    // The standalone verifier: an unanchored proof does not satisfy --anchor.
+    let verify = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_neleus-verify"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let proof_s = proof.to_str().unwrap();
+    assert!(verify(&["--chunk-proof", proof_s]).status.success());
+    assert!(
+        !verify(&["--chunk-proof", proof_s, "--anchor", &chunk])
+            .status
+            .success()
+    );
 
     // transparency chain.
     ok(&["--db", dbs, "checkpoint", "new", "--head", "main"]);
@@ -280,6 +303,21 @@ fn cli_storage_session_audit_surfaces() {
         bundle.to_str().unwrap(),
     ]);
     ok(&["--db", dbs, "audit", "verify", bundle.to_str().unwrap()]);
+
+    // The standalone verifier checks client signatures without receipts.
+    let keyf = tmp.path().join("c.key");
+    ok(&["key", "generate", "--out", keyf.to_str().unwrap()]);
+    let client = std::fs::read_to_string(tmp.path().join("c.key.pub")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_neleus-verify"))
+        .args([bundle.to_str().unwrap(), "--client-key", client.trim()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("signed requests: 0 verified"));
 }
 
 #[test]

@@ -294,7 +294,7 @@ enum ErasureCommands {
     },
     /// List recorded erasure records.
     List,
-    /// Verify every signed erasure record against a public key.
+    /// Verify every erasure record against a public key; an unsigned one fails.
     Verify {
         #[arg(long)]
         public_key: String,
@@ -1586,7 +1586,7 @@ fn main() -> Result<()> {
                 None => {
                     eprintln!("  Connection string   neleus://<token>@{}", handle.addr);
                     eprintln!(
-                        "  Mint a key first:   neleus-db auth add-key --id app --role writer"
+                        "  Use an API key:     neleus-db auth add-key --id app --role writer"
                     );
                 }
             }
@@ -1832,10 +1832,8 @@ fn main() -> Result<()> {
                         continue;
                     }
                     let record: neleus_db::erasure::ErasureRecord = serde_json::from_value(e.data)?;
-                    if record.signature.is_some() {
-                        neleus_db::erasure::verify_record(&record, &public_key)?;
-                        checked += 1;
-                    }
+                    neleus_db::erasure::verify_record(&record, &public_key)?;
+                    checked += 1;
                 }
                 emit(
                     json_output,
