@@ -54,7 +54,7 @@ NELEUS_BENCH_DURABILITY=full NELEUS_BENCH_ENCRYPT=1 NELEUS_BENCH_WRITES_ONLY=1 \
 
 GitHub Actions (`.github/workflows/ci.yml`) runs `cargo fmt --check`, the
 console build, `cargo test`, `cargo build --release`, and the SDK suites
-(Rust tests, Python-native check, TypeScript tests). Run `cargo clippy`
+(Rust, Python and TypeScript tests, Python-native check). Run `cargo clippy`
 locally; CI does not run it.
 
 ## Releasing

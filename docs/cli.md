@@ -1,8 +1,39 @@
 # CLI reference
 
-Two binaries: `neleus-db` and `neleus-verify`. Global flags: `--db <path>`
-(default `./neleus_db`), `--json`. `neleus-db <group> <cmd> --help` is
-authoritative.
+Two binaries: `neleus-db` and `neleus-verify`. Global flags: `--db <path>`,
+`--url <url>`, `--json`. `neleus-db <group> <cmd> --help` is authoritative.
+
+## Which store a command uses
+
+A store is a database folder, or the URL of a `serve` instance. The first of
+these that is set names it:
+
+1. `--url <url>`
+2. `--db <path>`
+3. env `NELEUS_URL`
+4. env `NELEUS_DB`
+5. the config file: its `url`, else its `db`
+6. `./neleus_db`
+
+A URL is `http://host[:port]`, `https://host[:port]`, or a connection string
+`neleus://[token@]host[:port]` (`neleuss://` for HTTPS; port 7117 when none is
+given). A path after the host is kept as a prefix of every route. `runs`, `hook` and `mcp` work on a URL. Every other command works on a
+folder: when the store is a URL it takes `--db`. Without one it takes env
+`NELEUS_DB`, else the config file's `db`, unless the URL came from `--url`.
+With no folder to take, it stops. An IPv6 address goes in brackets,
+`neleus://[::1]`. `db init`, `key generate` and `witness` read no store.
+
+The token for a URL is the first of: the one in a `neleus://token@...` URL,
+env `NELEUS_DB_TOKEN`, the config file's `token`. The config file's token is
+sent only to the config file's own `url`.
+
+The config file is the path in env `NELEUS_CONFIG`, else
+`$XDG_CONFIG_HOME/neleus/config.json`, else `~/.config/neleus/config.json`: a
+JSON object with optional `url`, `token` and `db`, readable by its owner only.
+
+- `use <path-or-url>`: Save the default store in the config file. A token in a `neleus://` URL is saved as `token` and is not printed. A new default replaces the old one, token included.
+- `use`: Print the store commands use now and what named it. Never prints the token.
+- `use --clear`: Remove the config file.
 
 ## db
 
@@ -10,11 +41,13 @@ authoritative.
 - `db reencrypt [--new-password-env <VAR>]`: Rotate the encryption password (default env `NELEUS_DB_NEW_ENCRYPTION_PASSWORD`).
 - `db pack <out> [--compress]`: Export to one file; `--compress` uses zstd.
 - `db unpack <input> [--force] [--verify-only]`: Restore from a pack, or only check it.
-- `db repack`: Consolidate loose objects into packs.
+- `db repack`: Merge each store's packs into one. Writes do this for small packs on their own.
 - `db packs`: List pack files.
-- `db gc [--prune] [--grace-secs <n>]`: Report unreachable objects and index files no head's newest indexed commit uses; delete with `--prune`. Grace default 3600. A later search at an old commit, or `audit replay`, rebuilds the index for that history.
+- `db repair [--apply]`: Report pack files whose index cannot be read; with `--apply`, rebuild each from the objects still whole in it and overwrite the old file. It works on a database that no longer opens. A pack reported as cut short has lost the objects past the cut: `db pull` from a peer that holds them brings them back.
+- `db gc [--prune] [--grace-secs <n>]`: Report unreachable objects and index files no head's newest indexed commit uses; delete with `--prune`. Grace default 3600. A later search at an old commit, or `audit replay`, rebuilds the index for that history. `--prune` also removes temp files left in the object folders by writers that died. `--prune` refuses a grace under 600. A write still running when a prune's cutoff passes what it stored fails with an error instead of naming what is gone: run it again. That check is made as the write goes: do not prune with a grace shorter than a writing process may stay paused (a suspended process, a paused container). A manifest stored for a later commit (`manifest put-doc`, `manifest put-run`, a run with `commit: false`) is kept for the grace, and a commit that names it after a prune has passed it fails the same way. A blob stored on its own (`blob put`) is kept only while its pack is younger than the grace: name it in a commit before then. The report also counts blobs an erasure took that the store holds again, brought back by a restored pack file or a peer (`--json` lists them as `erased_stored`); `--prune` removes them.
 - `db pull --remote <url> [--token-env <VAR>]`: Pull objects and fast-forward refs from a peer.
 - `db push --remote <url> [--token-env <VAR>]`: Push to a peer (fast-forward only).
+- `db durability [full|barrier|os]`: Print the durability mode, or save one in the database's config. A saved mode applies the next time the database is opened; a running `serve` keeps its mode until restarted.
 
 `--token-env` defaults to `NELEUS_DB_TOKEN`; the remote needs an admin key.
 
@@ -83,7 +116,7 @@ search record this run used), `--io-hashes in:<hash>|out:<hash>` (repeatable), `
 - `log <head>`: Walk commit history.
 - `proof state <head> <key> [--key-encoding ...]`: Membership or non-membership proof.
 - `proof chunk --head <h> --chunk <hash> [--include-content] [--anchor-head <h>] [--out <file>]`: Chunk proof bundle. `--head` is a head or commit; `--anchor-head` adds inclusion in that head's latest checkpoint; without `--out`, prints base64 JSON.
-- `proof verify-chunk <input>`: Verify a CBOR bundle from `proof chunk --out`; exit 1 if invalid.
+- `proof verify-chunk <input>`: Verify a CBOR bundle from `proof chunk --out`; exit 1 if invalid. Needs no database.
 
 ## index, search
 
@@ -110,10 +143,12 @@ hash is printed.
 ## runs, hook
 
 Explained in [runs.md](runs.md). `runs` takes `--head <h>` (default `main`)
-before the subcommand; `--where key=value` repeats.
+before the subcommand; `--where key=value` repeats. With a URL as the store,
+each `runs` subcommand calls the matching `/v1/runs` route and prints what it
+prints on a folder; the server names the author of what is written.
 
 - `runs put --file <json>`: Record a run from the fields of `POST /v1/runs`; `-` reads stdin.
-- `runs list [--where ...]`: List runs, newest first.
+- `runs list [--where ...]`: List runs by when each happened, newest first.
 - `runs show (--run <hash> | --trace <id>)`: One run, or a trace as a timeline; `--json` for the full record.
 - `runs stats [--group-by <field>] [--where ...]`: Totals and counts per group.
 - `runs diff <a> <b>`: What differs between two runs.
@@ -123,8 +158,15 @@ before the subcommand; `--where key=value` repeats.
 - `runs export --out <file> [--content] [--where ...]`: Matching runs as JSON lines.
 - `runs report --trace <id> --out <file> [--no-content] [--withhold <hash>]...`: A trace as one HTML file that `neleus-verify --report` checks.
 - `runs lesson --text <s> --run <hash>...`: Store a lesson drawn from runs.
-- `hook [--head <h>]`: Record one Claude Code hook event from stdin. Always exits 0.
-- `hook install [--settings <file>]`: Add the hook to a Claude Code settings file (default `.claude/settings.local.json`).
+- `hook [--head <h>] [--subject <id>] [--sign-key <file>]`: Record one Claude Code hook event from stdin. Always exits 0. With a key, the commit is signed; a key that cannot be read records nothing. With a subject, `erasure request --subject` reaches the run.
+- `hook [--subject <id>] [--sign-key <file>] install [--settings <file>]`: Add the hook to a Claude Code settings file (default `.claude/settings.local.json`), or rewrite the one already there for this database and head.
+- `hook [--head <h>] [--subject <id>] [--sign-key <file>] import <path>`: Import Claude Code session files as runs: one `.jsonl` file, or the ones directly inside a folder. Importing again adds only what is new.
+
+With a URL as the store, `hook` posts the event to the server, `hook install`
+writes commands that carry `--url` and no token, and `hook import` uploads the
+files. `--sign-key` is refused: the server signs its own commits. See
+[runs.md](runs.md) for the queue that holds events while the server cannot be
+reached.
 
 ## session
 
@@ -135,7 +177,7 @@ before the subcommand; `--where key=value` repeats.
 ## audit
 
 - `audit log --head <h> [--from <unix>] [--to <unix>]`: List retrieval records.
-- `audit export --head <h> --out <file> [--from] [--to] [--sign-key <seed>] [--anchor <checkpoint>]`: Write a `.nelaudit` bundle; `--anchor` adds a consistency proof from a retained checkpoint. Reads the head's whole record log and stops at 1,000,000 records; so does witnessing.
+- `audit export --head <h> --out <file> [--from] [--to] [--sign-key <seed>] [--anchor <checkpoint>]`: Write a `.nelaudit` bundle; `--anchor` adds a consistency proof from a retained checkpoint. Reads the head's whole record log; so does witnessing.
 - `audit verify <input> [--public-key <hex>] [--require-signature] [--anchor <checkpoint>]`: Verify a bundle offline, same as `neleus-verify`.
 - `audit replay --head <h> [--record <hash>]`: Rebuild the index from scratch and re-run recorded searches; exits 1 if any differ.
 
@@ -166,18 +208,25 @@ key, and backups and replicas keep their copies.
 
 ## mcp
 
-- `mcp [--head <h>]`: Serve this database to an MCP client over stdio (default head `main`).
+- `mcp [--head <h>]`: Serve this database to an MCP client over stdio (default head `main`). Creates the database if `--db` is missing or an empty directory.
 
 Tools: `search` (keywords, optional `doc_type`; recorded like every search,
 returns `commit` and `record`), `add_document`, `prove_chunk` (base64 proof
 for `neleus-verify --chunk-proof`), `session_append`, `session_list`,
 `lesson_add`, `runs_list`, `runs_stats`, `run_show`. Calls run as
 principal `mcp` and pass through write policies. The process opens the
-database directly; no `serve` is needed. Client config:
+database directly; no `serve` is needed. Speaks MCP 2026-07-28, and 2025-11-25
+back to 2024-11-05 for clients that open with `initialize`. Client config:
 
 ```json
 { "mcpServers": { "neleus": { "command": "neleus-db", "args": ["--db", "/path/to/db", "mcp"] } } }
 ```
+
+With a URL as the store (`"args": ["--url", "http://host:7117", "mcp"]`, token
+in `NELEUS_DB_TOKEN` or saved with `use`), the same tools call the server's
+routes and nothing is opened or created locally. Calls then run as the token's
+key, and `search` returns a short `preview` of each chunk in place of its
+`text`.
 
 ## serve, auth
 
@@ -189,7 +238,9 @@ database directly; no `serve` is needed. Client config:
 `serve` flags:
 
 - `--addr <a>`: Bind address (default `127.0.0.1:7117`).
-- `--allow-remote`: Allow non-loopback binds; requires auth keys. Terminate TLS in front.
+- `--allow-remote`: Allow non-loopback binds; requires auth keys and either `--tls-cert`/`--tls-key` or `--tls-proxy`.
+- `--tls-cert <pem>`, `--tls-key <pem>`: Certificate chain and private key (both or neither). The listener then speaks HTTPS only (TLS 1.3); a changed pair is picked up without a restart.
+- `--tls-proxy`: TLS is terminated in front of the listener.
 - `--no-auth`: Disable auth (loopback only).
 - `--no-bootstrap`: Do not mint the loopback bootstrap admin token (minted only while no API key exists).
 - `--cors-origin <origin>`: Set `Access-Control-Allow-Origin`; `*` allows any.

@@ -1,6 +1,7 @@
 //! MCP server over stdio: newline-delimited JSON-RPC 2.0. Tools act on one
-//! head through the in-process engine, so a search here is recorded like any
-//! other. Nothing but protocol messages may be written to the output.
+//! head through the in-process engine or a server's routes, so a search here
+//! is recorded like any other. Nothing but protocol messages may be written
+//! to the output.
 
 use std::io::{BufRead, Write};
 
@@ -11,32 +12,58 @@ use crate::engine::{Engine, SearchFilter, SearchQuery};
 use crate::hash::Hash;
 use crate::manifest::ChunkingSpec;
 use crate::policy::{WriteContext, enforce_write};
+use crate::remote::{Server, on_head};
 
-/// Newest first; an unknown client version gets the newest.
-const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// Stateless revision: each request names its version in `_meta`.
+const PROTOCOL_VERSION: &str = "2026-07-28";
+/// `initialize` handshake revisions, newest first; an unknown client version gets the newest.
+const HANDSHAKE_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const PRINCIPAL: &str = "mcp";
 const MAX_TOP_K: u64 = 50;
 
+const META: &str = "io.modelcontextprotocol/";
+/// The tool list is fixed for the life of the process.
+const LIST_TTL_MS: u64 = 3_600_000;
+
 /// Serve until `input` closes.
-pub fn serve(
-    engine: &Engine,
+pub fn serve(engine: &Engine, head: &str, input: impl BufRead, output: impl Write) -> Result<()> {
+    serve_with(head, input, output, &|name, args| {
+        engine.sync_erasure()?;
+        call(engine, head, name, args)
+    })
+}
+
+/// `serve`, with each tool answered by the matching route of `server`.
+pub fn serve_remote(
+    server: &Server,
     head: &str,
     input: impl BufRead,
-    mut output: impl Write,
+    output: impl Write,
 ) -> Result<()> {
+    serve_with(head, input, output, &|name, args| {
+        call_remote(server, head, name, args)
+    })
+}
+
+type Call<'a> = &'a dyn Fn(&str, &Value) -> Result<Value>;
+
+fn serve_with(head: &str, input: impl BufRead, mut output: impl Write, call: Call) -> Result<()> {
+    // A pack merge a call queues runs once its reply is out.
+    let _held = crate::atomic::hold_later();
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(engine, head, &msg),
+            Ok(msg) => handle(head, &msg, call),
             Err(e) => Some(error(Value::Null, -32700, &format!("parse error: {e}"))),
         };
         if let Some(reply) = reply {
             writeln!(output, "{reply}")?;
             output.flush()?;
         }
+        crate::atomic::run_held();
     }
     Ok(())
 }
@@ -45,32 +72,71 @@ fn error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+fn server_info() -> Value {
+    json!({"name": "neleus-db", "version": env!("CARGO_PKG_VERSION")})
+}
+
+fn instructions(head: &str) -> String {
+    format!(
+        "Verifiable memory on head '{head}'. Every search is recorded in a tamper-evident \
+         log; keep the `record` and `commit` a search returns with any answer built on it."
+    )
+}
+
 // `None` for notifications, which take no reply.
-fn handle(engine: &Engine, head: &str, msg: &Value) -> Option<Value> {
+fn handle(head: &str, msg: &Value, call: Call) -> Option<Value> {
     let Some(method) = msg.get("method").and_then(Value::as_str) else {
         return Some(error(Value::Null, -32600, "invalid request"));
     };
     let id = msg.get("id")?.clone();
     let params = msg.get("params").unwrap_or(&Value::Null);
-    let result = match method {
-        "initialize" => {
+    let field = |name: &str| params["_meta"].get(format!("{META}{name}"));
+    let stateless = field("protocolVersion").is_some()
+        || matches!(method, "server/discover" | "subscriptions/listen");
+    if stateless {
+        let Some(asked) = field("protocolVersion").and_then(Value::as_str) else {
+            return Some(error(id, -32602, "_meta needs a protocolVersion string"));
+        };
+        if asked != PROTOCOL_VERSION {
+            let mut reply = error(id, -32022, "unsupported protocol version");
+            reply["error"]["data"] = json!({"supported": [PROTOCOL_VERSION], "requested": asked});
+            return Some(reply);
+        }
+        if !field("clientCapabilities").is_some_and(Value::is_object) {
+            return Some(error(id, -32602, "_meta needs a clientCapabilities object"));
+        }
+    }
+    let mut result = match method {
+        "server/discover" => json!({
+            "supportedVersions": [PROTOCOL_VERSION],
+            "capabilities": {"tools": {}},
+            "instructions": instructions(head),
+        }),
+        // Nothing here ever changes, so the stream opens with no notification types.
+        "subscriptions/listen" => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": {
+                    "_meta": {format!("{META}subscriptionId"): id},
+                    "notifications": {},
+                },
+            }));
+        }
+        "initialize" if !stateless => {
             let asked = params.get("protocolVersion").and_then(Value::as_str);
-            let version = PROTOCOL_VERSIONS
+            let version = HANDSHAKE_VERSIONS
                 .iter()
                 .find(|v| Some(**v) == asked)
-                .unwrap_or(&PROTOCOL_VERSIONS[0]);
+                .unwrap_or(&HANDSHAKE_VERSIONS[0]);
             json!({
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "neleus-db", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": format!(
-                    "Verifiable memory on head '{head}'. Every search is recorded in a \
-                     tamper-evident log; keep the `record` and `commit` a search returns \
-                     with any answer built on it."
-                ),
+                "serverInfo": server_info(),
+                "instructions": instructions(head),
             })
         }
-        "ping" => json!({}),
+        "ping" if !stateless => json!({}),
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -78,10 +144,7 @@ fn handle(engine: &Engine, head: &str, msg: &Value) -> Option<Value> {
             if !tools().iter().any(|t| t["name"] == name) {
                 return Some(error(id, -32602, &format!("unknown tool '{name}'")));
             }
-            let (text, failed) = match engine
-                .sync_erasure()
-                .and_then(|()| call(engine, head, name, args))
-            {
+            let (text, failed) = match call(name, args) {
                 Ok(v) => (v.to_string(), false),
                 Err(e) => (e.to_string(), true),
             };
@@ -89,21 +152,44 @@ fn handle(engine: &Engine, head: &str, msg: &Value) -> Option<Value> {
         }
         other => return Some(error(id, -32601, &format!("method '{other}' not found"))),
     };
+    if stateless {
+        result["resultType"] = json!("complete");
+        result["_meta"] = json!({format!("{META}serverInfo"): server_info()});
+        if matches!(method, "server/discover" | "tools/list") {
+            result["ttlMs"] = json!(LIST_TTL_MS);
+            result["cacheScope"] = json!("public");
+        }
+    }
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
 fn tools() -> Vec<Value> {
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+    let tool = |name: &str,
+                title: &str,
+                read_only: bool,
+                description: &str,
+                properties: Value,
+                required: &[&str]| {
         json!({
             "name": name,
+            "title": title,
             "description": description,
             "inputSchema": {"type": "object", "properties": properties, "required": required},
+            "annotations": {
+                "title": title,
+                "readOnlyHint": read_only,
+                "destructiveHint": false,
+                "openWorldHint": false,
+            },
         })
     };
     let text = |description: &str| json!({"type": "string", "description": description});
     vec![
         tool(
             "search",
+            "Search documents",
+            // Not read-only: every search appends a record.
+            false,
             "Search stored documents by keywords. The search is recorded. Returns matching \
              chunks with their text, plus the `commit` searched and the `record` hash that \
              proves this search happened.",
@@ -117,6 +203,8 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "add_document",
+            "Add a document",
+            false,
             "Store a document so later searches can find it. Returns the new `commit`.",
             json!({
                 "source": text("Name or origin of the document, e.g. a file name or URL."),
@@ -126,6 +214,8 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "prove_chunk",
+            "Prove a search result",
+            true,
             "Make an offline-checkable proof that a chunk was stored at a commit. Returns \
              base64 `proof_cbor` for `neleus-verify --chunk-proof <file>`.",
             json!({
@@ -137,6 +227,8 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "session_append",
+            "Save a session turn",
+            false,
             "Save one turn of conversation memory under a session id.",
             json!({
                 "session_id": text("Session to append to."),
@@ -148,12 +240,16 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "session_list",
+            "Read a session",
+            true,
             "Read back a session's saved turns, oldest first.",
             json!({"session_id": text("Session to read.")}),
             &["session_id"],
         ),
         tool(
             "lesson_add",
+            "Save a lesson",
+            false,
             "Store a lesson learned from past runs so later searches with `doc_type` \
              `lesson` find it. Erasing the runs' subject removes the lesson.",
             json!({
@@ -165,6 +261,8 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "runs_list",
+            "List agent runs",
+            true,
             "List recorded agent runs, newest first, with their tool calls, errors, token use \
              and flags. Every filter is optional.",
             json!({
@@ -176,14 +274,16 @@ fn tools() -> Vec<Value> {
                 "trace": text("Only this trace (one task or session)."),
                 "label": text("Only runs carrying this label."),
                 "text": text("Words that must all appear in the run's prompt, output or tool data."),
-                "from": {"type": "integer", "description": "Recorded at or after this Unix time."},
-                "to": {"type": "integer", "description": "Recorded at or before this Unix time."},
+                "from": {"type": "integer", "description": "Happened at or after this Unix time."},
+                "to": {"type": "integer", "description": "Happened at or before this Unix time."},
                 "limit": {"type": "integer", "description": "Runs to return (default 100, max 1000)."},
             }),
             &[],
         ),
         tool(
             "runs_stats",
+            "Summarize agent runs",
+            true,
             "Count recorded runs: totals, counts per group, repeated tool calls, unusually \
              large runs. Takes the filters of `runs_list`.",
             json!({
@@ -192,13 +292,15 @@ fn tools() -> Vec<Value> {
                 "status": text("`ok` or `error`."),
                 "tool": text("Only runs that called this tool."),
                 "agent": text("Only this agent."),
-                "from": {"type": "integer", "description": "Recorded at or after this Unix time."},
-                "to": {"type": "integer", "description": "Recorded at or before this Unix time."},
+                "from": {"type": "integer", "description": "Happened at or after this Unix time."},
+                "to": {"type": "integer", "description": "Happened at or before this Unix time."},
             }),
             &[],
         ),
         tool(
             "run_show",
+            "Show a run",
+            true,
             "Read one run in full (prompt, tool inputs and outputs, output), or every run of \
              a trace in order. Give `run` or `trace`.",
             json!({
@@ -351,6 +453,72 @@ fn call(engine: &Engine, head: &str, name: &str, args: &Value) -> Result<Value> 
     }
 }
 
+fn call_remote(server: &Server, head: &str, name: &str, args: &Value) -> Result<Value> {
+    let (path, body) = match name {
+        "search" => {
+            let query = text_arg(args, "query")?;
+            let top_k = args.get("top_k").and_then(Value::as_u64).unwrap_or(5);
+            let body = json!({
+                "at": head,
+                "query": query,
+                "mode": "hybrid",
+                "top_k": top_k.clamp(1, MAX_TOP_K),
+                "commit": args.get("commit"),
+                "filter": {"doc_type": args.get("doc_type")},
+            });
+            // The route answers with a preview of each chunk, not its text.
+            let found = server.post_json("/v1/search", &body)?;
+            return Ok(json!({
+                "head": head,
+                "commit": found["commit"],
+                "record": found["audit_manifest"],
+                "hits": found["hits"],
+            }));
+        }
+        "add_document" => {
+            let (source, text) = (text_arg(args, "source")?, text_arg(args, "text")?);
+            ("/v1/documents", json!({"source": source, "text": text}))
+        }
+        "prove_chunk" => {
+            let anchor = args.get("anchor").and_then(Value::as_bool) == Some(true);
+            let ask = |content: bool| {
+                let body = json!({
+                    "commit": text_arg(args, "commit")?,
+                    "chunk": text_arg(args, "chunk")?,
+                    "include_content": content,
+                    "anchor_head": anchor.then_some(head),
+                });
+                server.post_json("/v1/proofs/chunk", &on_head(head, &body))
+            };
+            // A key held to one tenant is refused the chunk's text; the proof
+            // stands without it.
+            return ask(true).or_else(|e| match e.to_string().starts_with("forbidden") {
+                true => ask(false),
+                false => Err(e),
+            });
+        }
+        "session_append" => {
+            let body = json!({
+                "session_id": text_arg(args, "session_id")?,
+                "content": text_arg(args, "content")?,
+                "role": args.get("role"),
+                "ttl_secs": args.get("ttl_secs"),
+            });
+            ("/v1/sessions/append", body)
+        }
+        "session_list" => {
+            let body = json!({"session_id": text_arg(args, "session_id")?});
+            ("/v1/sessions/list", body)
+        }
+        "lesson_add" => ("/v1/runs/lesson", args.clone()),
+        "runs_list" => ("/v1/runs/list", args.clone()),
+        "runs_stats" => ("/v1/runs/stats", args.clone()),
+        "run_show" => ("/v1/runs/show", args.clone()),
+        other => bail!("tool '{other}' needs a local folder: start with --db"),
+    };
+    server.post_json(path, &on_head(head, &body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +556,35 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_a_call_queues_runs_once_its_reply_is_out() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        struct Out(Rc<RefCell<Vec<&'static str>>>);
+        impl Write for Out {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.borrow_mut().push("reply");
+                Ok(())
+            }
+        }
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let call: Call = &|_, _| {
+            let seen = Rc::clone(&seen);
+            crate::atomic::batched(|| {
+                crate::atomic::later(Box::new(move || seen.borrow_mut().push("merge")));
+                Ok(json!({}))
+            })
+        };
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "session_list", "arguments": {}}});
+        let lines = format!("{req}\n{req}\n");
+        serve_with("main", lines.as_bytes(), Out(Rc::clone(&seen)), call).unwrap();
+        assert_eq!(*seen.borrow(), ["reply", "merge", "reply", "merge"]);
+    }
+
+    #[test]
     fn handshake_lists_tools_and_ignores_notifications() {
         let (_tmp, engine) = engine();
         let init = |v: &str| {
@@ -411,7 +608,7 @@ mod tests {
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(
             replies[1]["result"]["protocolVersion"],
-            PROTOCOL_VERSIONS[0]
+            HANDSHAKE_VERSIONS[0]
         );
         let names: Vec<&str> = replies[2]["result"]["tools"]
             .as_array()
@@ -433,9 +630,84 @@ mod tests {
                 "run_show"
             ]
         );
+        let read_only: Vec<&str> = replies[2]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["annotations"]["readOnlyHint"] == true)
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            read_only,
+            [
+                "prove_chunk",
+                "session_list",
+                "runs_list",
+                "runs_stats",
+                "run_show"
+            ]
+        );
         assert_eq!(replies[3]["error"]["code"], -32700);
         assert_eq!(replies[4]["error"]["code"], -32601);
         assert_eq!(replies[5]["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn stateless_requests_need_no_handshake() {
+        let (_tmp, engine) = engine();
+        let ask = |method: &str, mut params: Value, meta: Value| {
+            params["_meta"] = meta;
+            let req = json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params});
+            run(&engine, &[req.to_string()]).remove(0)
+        };
+        let meta = json!({
+            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+
+        let found = ask("server/discover", json!({}), meta.clone());
+        assert_eq!(
+            found["result"]["supportedVersions"],
+            json!([PROTOCOL_VERSION])
+        );
+        let listed = ask("tools/list", json!({}), meta.clone());
+        for reply in [&found, &listed] {
+            let result = &reply["result"];
+            assert_eq!(result["resultType"], "complete");
+            assert_eq!(result["cacheScope"], "public");
+            assert!(result["ttlMs"].is_u64());
+            let server = &result["_meta"]["io.modelcontextprotocol/serverInfo"];
+            assert_eq!(server["name"], "neleus-db");
+        }
+        let call = json!({"name": "session_list", "arguments": {"session_id": "s"}});
+        let called = ask("tools/call", call, meta.clone());
+        assert_eq!(called["result"]["resultType"], "complete");
+        assert_eq!(called["result"]["isError"], false);
+
+        let ack = ask("subscriptions/listen", json!({}), meta.clone());
+        assert_eq!(ack["method"], "notifications/subscriptions/acknowledged");
+        assert_eq!(
+            ack["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            7
+        );
+
+        for gone in ["initialize", "ping"] {
+            let reply = ask(gone, json!({}), meta.clone());
+            assert_eq!(reply["error"]["code"], -32601, "{gone}");
+        }
+        let mut old = meta.clone();
+        old["io.modelcontextprotocol/protocolVersion"] = json!("1900-01-01");
+        let refused = ask("tools/list", json!({}), old);
+        assert_eq!(refused["error"]["code"], -32022);
+        assert_eq!(
+            refused["error"]["data"],
+            json!({"supported": [PROTOCOL_VERSION], "requested": "1900-01-01"})
+        );
+        let version_only = json!({"io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION});
+        for bad in [json!({}), version_only] {
+            let reply = ask("server/discover", json!({}), bad);
+            assert_eq!(reply["error"]["code"], -32602);
+        }
     }
 
     #[test]

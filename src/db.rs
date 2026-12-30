@@ -1,5 +1,4 @@
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,11 +15,13 @@ use crate::hash::Hash;
 use crate::lock::flock_exclusive;
 use crate::manifest::ManifestStore;
 use crate::object_store::ObjectStore;
+use crate::packstore::PACK_DIR;
 use crate::refs::RefsStore;
 use crate::state::StateStore;
 use crate::wal::{Wal, WalRecoveryReport};
 
-const DB_CONFIG_SCHEMA_VERSION: u32 = 5;
+// The store's format: bumped whenever objects are laid out another way.
+const DB_CONFIG_SCHEMA_VERSION: u32 = 7;
 /// A loser re-runs `op` (a copy-on-write path rebuild) per attempt, so 16 was
 /// reachable with two competing writers.
 const DEFAULT_CAS_RETRIES: usize = 64;
@@ -105,8 +106,8 @@ impl RepackSummary {
         self.blobs.packed_objects + self.objects.packed_objects
     }
 
-    pub fn reclaimed_loose(&self) -> usize {
-        self.blobs.reclaimed_loose + self.objects.reclaimed_loose
+    pub fn merged_packs(&self) -> usize {
+        self.blobs.merged_packs + self.objects.merged_packs
     }
 
     pub fn pack_bytes(&self) -> u64 {
@@ -171,6 +172,11 @@ impl Database {
         fs::create_dir_all(root.join("meta"))?;
 
         let cfg_path = root.join("meta").join("config.json");
+        // Two first starts at once must agree on one secret.
+        let init_lock = flock_exclusive(
+            root.join("meta").join("recovery.lock"),
+            Duration::from_secs(10),
+        )?;
         if !cfg_path.exists() {
             let cfg = Config {
                 schema_version: DB_CONFIG_SCHEMA_VERSION,
@@ -187,6 +193,7 @@ impl Database {
             let bytes = serde_json::to_vec_pretty(&cfg)?;
             crate::atomic::write_atomic_private(&cfg_path, &bytes)?;
         }
+        drop(init_lock);
 
         let db = Self::open(root)?;
         let _ = db.state_store.empty_root()?;
@@ -205,7 +212,7 @@ impl Database {
             ));
         }
 
-        let _recovery_lock = flock_exclusive(
+        let recovery_lock = flock_exclusive(
             root.join("meta").join("recovery.lock"),
             Duration::from_secs(10),
         )?;
@@ -267,17 +274,19 @@ impl Database {
         let _report: WalRecoveryReport = wal.recover_refs(refs.root())?;
 
         // Remove orphan atomic-write temp files left by dead processes.
-        // Recursive under blobs/objects (sharded) and refs (`feature/foo`
-        // namespaces create subdirectories). Live PIDs (peers writing now,
-        // or our own) are skipped by `cleanup_orphan_temps`.
-        let _ = cleanup_orphan_temps(&root.join("blobs"), true)?;
-        let _ = cleanup_orphan_temps(&root.join("objects"), true)?;
+        // Recursive under refs (`feature/foo` namespaces create
+        // subdirectories). Live PIDs (peers writing now, or our own) are
+        // skipped. A dead writer's temp pack is overwritten first: it may be
+        // one an erasure was retiring.
+        for cas in ["blobs", "objects"] {
+            crate::packstore::clear_temps(&root.join(cas).join(PACK_DIR))?;
+        }
         let _ = cleanup_orphan_temps(&root.join("refs").join("heads"), true)?;
         let _ = cleanup_orphan_temps(&root.join("refs").join("states"), true)?;
         let _ = cleanup_orphan_temps(&root.join("refs").join("checkpoints"), true)?;
         let _ = cleanup_orphan_temps(&root.join("meta"), false)?;
 
-        Ok(Self {
+        let db = Self {
             root,
             blob_store,
             object_store,
@@ -287,7 +296,11 @@ impl Database {
             refs,
             wal,
             config,
-        })
+        };
+        // Outside the recovery lock: it may rebuild the index.
+        drop(recovery_lock);
+        crate::erasure::finish(&db).context("finishing an erasure that was interrupted")?;
+        Ok(db)
     }
 
     pub fn resolve_state_root(&self, head: &str) -> Result<Hash> {
@@ -347,6 +360,24 @@ impl Database {
         })
     }
 
+    /// Store a manifest with `put` and list it as staged for `head`, for a
+    /// commit to name later. One write: an erasure sees both or neither.
+    pub fn stage_manifest(&self, head: &str, put: impl FnOnce() -> Result<Hash>) -> Result<Hash> {
+        self.blob_store.writing(|| {
+            let manifest = put()?;
+            self.refs.stage(manifest, head)?;
+            Ok(manifest)
+        })
+    }
+
+    /// Run `write` on this thread as one write: the objects it stores go into
+    /// one pack per store, and one flush ends it. Not all-or-nothing: what a
+    /// failed one stored stays, unnamed. An erasure waits until it returns;
+    /// an erasure, a prune or a key rotation inside it is refused.
+    pub fn batch<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.blob_store.writing(write)
+    }
+
     /// Commit `manifests` onto `head`, advancing the head ref. Fails loudly
     /// rather than silently rolling back a concurrent staged write. Each
     /// manifest is also indexed in the commit's state under
@@ -367,13 +398,31 @@ impl Database {
                 .object_store
                 .get_typed_bytes(crate::manifest::MANIFEST_TAG, *m)
             {
-                let lists = crate::runs::lists_for(self, head, &bytes);
+                let lists = crate::runs::lists_for(self, head, *m, &bytes)?;
                 if !lists.is_empty() && !logged.iter().any(|(h, _)| h == m) {
                     logged.push((*m, lists));
                 }
             }
         }
-        self.commit_logged(head, author, message, manifests, &logged, now)
+        crate::atomic::batched(|| {
+            // One this batch did not store may be on the staged list: kept
+            // by every prune whose cutoff came no later than its listing.
+            let mut listed = Vec::new();
+            for m in &manifests {
+                if !self.object_store.cas().staged_here(*m)
+                    && let Some(at) = self.refs.staged_at(*m)?
+                {
+                    crate::atomic::exposed_at(at + crate::cas::REUSE_AGE, &self.root.join("meta"));
+                    listed.push(*m);
+                }
+            }
+            let commit = self.commit_logged(head, author, message, manifests, &logged, now)?;
+            for m in listed {
+                // The commit stands; a prune drops a listing left behind.
+                let _ = self.refs.unstage(m);
+            }
+            Ok(commit)
+        })
     }
 
     pub fn log_len(&self, root: Hash, list: &str) -> Result<u64> {
@@ -395,6 +444,25 @@ impl Database {
     }
 
     fn commit_logged(
+        &self,
+        head: &str,
+        author: &str,
+        message: &str,
+        manifests: Vec<Hash>,
+        logged: &[(Hash, Vec<String>)],
+        now: u64,
+    ) -> Result<Hash> {
+        crate::atomic::batched(|| {
+            // Ahead of the commit lock: this may wait for a prune to end.
+            crate::atomic::in_time()?;
+            let commit = self.commit_unflushed(head, author, message, manifests, logged, now)?;
+            // The head has moved and is read at once, whatever batch the caller is in.
+            crate::atomic::flush()?;
+            Ok(commit)
+        })
+    }
+
+    fn commit_unflushed(
         &self,
         head: &str,
         author: &str,
@@ -532,23 +600,25 @@ impl Database {
     where
         F: FnMut(Hash) -> Result<Hash>,
     {
-        for attempt in 0..DEFAULT_CAS_RETRIES {
-            let expected_state = self.refs.state_get(head)?;
-            let base_root = self.resolve_base_root_for_state_update(head, expected_state)?;
-            let new_root = op(base_root)?;
-            if self
-                .refs
-                .state_compare_and_set(head, expected_state, new_root)?
-            {
-                return Ok(new_root);
+        crate::atomic::batched(|| {
+            for attempt in 0..DEFAULT_CAS_RETRIES {
+                let expected_state = self.refs.state_get(head)?;
+                let base_root = self.resolve_base_root_for_state_update(head, expected_state)?;
+                let new_root = op(base_root)?;
+                if self
+                    .refs
+                    .state_compare_and_set(head, expected_state, new_root)?
+                {
+                    return Ok(new_root);
+                }
+                cas_backoff(attempt);
             }
-            cas_backoff(attempt);
-        }
 
-        Err(anyhow::anyhow!(
-            "concurrent state update contention on head '{}', retry command",
-            head
-        ))
+            Err(anyhow::anyhow!(
+                "concurrent state update contention on head '{}', retry command",
+                head
+            ))
+        })
     }
 
     /// Re-encrypt all blobs and objects with a new password.
@@ -571,6 +641,7 @@ impl Database {
     /// Returns the number of files re-encrypted under the new key (i.e.,
     /// excludes already-rotated files).
     pub fn rotate_encryption_key(&self, new_password: &str) -> Result<usize> {
+        crate::atomic::outside("a key rotation")?;
         let enc_config = self
             .config
             .encryption
@@ -601,14 +672,21 @@ impl Database {
             self.root.join("meta").join("rotation.lock"),
             Duration::from_secs(30),
         )?;
+        // Rotation rewrites packs, as gc, erasure and merging do.
+        let _maintenance = flock_exclusive(
+            self.root.join("meta").join("maintenance.lock"),
+            Duration::from_secs(30),
+        )?;
 
         let mut count = 0usize;
         for dir in [self.root.join("blobs"), self.root.join("objects")] {
-            count += reencrypt_cas_dir(&dir, &old_runtime, &new_runtime)?;
             count += crate::packstore::rewrite_packs_mapping(&dir, &|hash, raw| {
                 reencrypt_bytes(raw, hash, &old_runtime, &new_runtime)
+                    .with_context(|| format!("rotation aborted: {hash}"))
             })?;
         }
+        self.blob_store.reload()?;
+        self.object_store.reload()?;
 
         // The index is ciphertext under the old key: drop it, the next search
         // rebuilds it under the new one.
@@ -629,17 +707,35 @@ impl Database {
         Ok(count)
     }
 
-    /// Consolidate loose `blobs/` and `objects/` into pack files, removing the
-    /// loose copies. Crash-safe (pack fsynced before any delete) and held under
-    /// `meta/maintenance.lock` so repack and GC can't run at once.
+    /// Merge the packs of `blobs/` and of `objects/` into one each, keeping one
+    /// copy of every object. Crash-safe (the merged pack is flushed before any
+    /// is removed) and held under `meta/maintenance.lock`, as every pack
+    /// rewrite is.
     pub fn repack(&self) -> Result<RepackSummary> {
         let _lock = flock_exclusive(
             self.root.join("meta").join("maintenance.lock"),
             Duration::from_secs(30),
         )?;
-        let blobs = crate::packstore::pack_loose(&self.root.join("blobs"))?;
-        let objects = crate::packstore::pack_loose(&self.root.join("objects"))?;
+        let blobs = crate::packstore::merge(&self.root.join("blobs"), true)?;
+        let objects = crate::packstore::merge(&self.root.join("objects"), true)?;
+        self.blob_store.reload()?;
+        self.object_store.reload()?;
         Ok(RepackSummary { blobs, objects })
+    }
+
+    /// Report packs whose index cannot be read; with `apply`, rebuild each
+    /// from the objects still whole in it. Takes the folder, not an open
+    /// database: one with an erasure to finish does not open while the pack
+    /// that erasure must rewrite is damaged.
+    pub fn repair(root: &Path, apply: bool) -> Result<Vec<crate::packstore::Damage>> {
+        check_format(root)?;
+        let _lock = flock_exclusive(
+            root.join("meta").join("maintenance.lock"),
+            Duration::from_secs(30),
+        )?;
+        let mut found = crate::packstore::repair(&root.join("blobs"), apply)?;
+        found.extend(crate::packstore::repair(&root.join("objects"), apply)?);
+        Ok(found)
     }
 
     pub fn encryption_runtime(&self) -> Option<Arc<EncryptionRuntime>> {
@@ -656,6 +752,39 @@ pub fn init(path: impl AsRef<Path>) -> Result<()> {
     Database::init(path)
 }
 
+/// Refuse the database at `path` if another build's format, without opening it.
+pub fn check_format(path: impl AsRef<Path>) -> Result<()> {
+    load_config(&path.as_ref().join("meta").join("config.json")).map(|_| ())
+}
+
+/// The durability mode the database at `path` opens with.
+pub fn durability(path: impl AsRef<Path>) -> Result<String> {
+    let config = load_config(&path.as_ref().join("meta").join("config.json"))?;
+    Ok(config.durability.unwrap_or_else(|| "full".into()))
+}
+
+/// Save the durability mode for the next open; a running process keeps its own.
+pub fn set_durability(path: impl AsRef<Path>, mode: &str) -> Result<()> {
+    if !matches!(mode, "full" | "barrier" | "os") {
+        return Err(anyhow::anyhow!(
+            "unknown durability '{mode}' (expected \"full\", \"barrier\", or \"os\")"
+        ));
+    }
+    let meta = path.as_ref().join("meta");
+    if !meta.join("config.json").exists() {
+        return Err(anyhow::anyhow!(
+            "database not initialized at {}",
+            path.as_ref().display()
+        ));
+    }
+    // An open may be writing the config's master salt.
+    let _recovery_lock = flock_exclusive(meta.join("recovery.lock"), Duration::from_secs(10))?;
+    let mut config = load_config(&meta.join("config.json"))?;
+    config.durability = Some(mode.to_string());
+    let bytes = serde_json::to_vec_pretty(&config)?;
+    crate::atomic::write_atomic_private(&meta.join("config.json"), &bytes)
+}
+
 pub fn open(path: impl AsRef<Path>) -> Result<Database> {
     Database::open(path)
 }
@@ -666,8 +795,14 @@ fn load_config(cfg_path: &Path) -> Result<Config> {
     let cfg: Config = serde_json::from_slice(&raw)
         .with_context(|| format!("failed to parse config {}", cfg_path.display()))?;
     if cfg.schema_version != DB_CONFIG_SCHEMA_VERSION {
+        let other = if cfg.schema_version < DB_CONFIG_SCHEMA_VERSION {
+            "an older"
+        } else {
+            "a newer"
+        };
         return Err(anyhow::anyhow!(
-            "unsupported config schema_version {} (expected {})",
+            "{} was written by {other} build of neleus-db: its store is format {} and this build reads format {}",
+            cfg_path.display(),
             cfg.schema_version,
             DB_CONFIG_SCHEMA_VERSION
         ));
@@ -696,53 +831,6 @@ fn build_encryption_runtime(config: &Config) -> Result<Option<Arc<EncryptionRunt
     )?;
     let runtime = EncryptionRuntime::from_config(enc.clone(), password)?;
     Ok(Some(Arc::new(runtime)))
-}
-
-/// Walk a CAS directory recursively and re-encrypt every file from
-/// `old_runtime` to `new_runtime`.
-///
-/// Decryption with the new runtime is tried as a fallback before declaring
-/// failure, so files left in the new format by a previously-interrupted
-/// rotation are recognized and left alone. A file that decrypts with
-/// neither key is genuinely corrupt; the rotation aborts with an error
-/// rather than silently masking it.
-fn reencrypt_cas_dir(
-    dir: &Path,
-    old_runtime: &Arc<EncryptionRuntime>,
-    new_runtime: &Arc<EncryptionRuntime>,
-) -> Result<usize> {
-    let mut count = 0usize;
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e.into()),
-    };
-
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            count += reencrypt_cas_dir(&path, old_runtime, new_runtime)?;
-            continue;
-        }
-        let Some(hash) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.parse::<Hash>().ok())
-        else {
-            continue;
-        };
-
-        let raw = fs::read(&path)?;
-        if let Some(rotated) = reencrypt_bytes(&raw, hash, old_runtime, new_runtime)
-            .with_context(|| format!("rotation aborted: {}", path.display()))?
-        {
-            crate::atomic::write_atomic(&path, &rotated)?;
-            count += 1;
-        }
-    }
-
-    Ok(count)
 }
 
 /// `None` when `raw` already reads under the new key (an interrupted run).
@@ -848,19 +936,20 @@ mod tests {
         let db_root = tmp.path().join("neleus_db");
         Database::init(&db_root).unwrap();
 
-        // Older objects carry no storage frame tag; without this gate the DB
+        // An older store lays its objects out another way; without this gate the DB
         // opens clean and dies on the first read with an unactionable error.
         let cfg_path = db_root.join("meta").join("config.json");
-        let mut v: serde_json::Value =
-            serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
-        v["schema_version"] = serde_json::json!(DB_CONFIG_SCHEMA_VERSION - 1);
-        fs::write(&cfg_path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-
-        let err = Database::open(&db_root).unwrap_err().to_string();
-        assert!(
-            err.contains("unsupported config schema_version"),
-            "expected a version error naming the mismatch, got: {err}"
-        );
+        let stamp = |version: u32| {
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+            v["schema_version"] = serde_json::json!(version);
+            fs::write(&cfg_path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+            Database::open(&db_root).unwrap_err().to_string()
+        };
+        let older = stamp(DB_CONFIG_SCHEMA_VERSION - 1);
+        assert!(older.contains("an older build"), "{older}");
+        let newer = stamp(DB_CONFIG_SCHEMA_VERSION + 1);
+        assert!(newer.contains("a newer build"), "{newer}");
     }
 
     #[test]
@@ -950,6 +1039,21 @@ mod tests {
 
         let _db = Database::open(&db_root).unwrap();
         assert!(!orphan.exists(), "nested orphan temp survived open");
+    }
+
+    #[test]
+    fn open_cleans_orphan_temp_in_a_pack_dir() {
+        let tmp = TempDir::new().unwrap();
+        let db_root = tmp.path().join("neleus_db");
+        Database::init(&db_root).unwrap();
+
+        let pack_dir = db_root.join("blobs").join(PACK_DIR);
+        fs::create_dir_all(&pack_dir).unwrap();
+        let orphan = pack_dir.join(format!(".pack.tmp-{}-1-0", i32::MAX as u32));
+        fs::write(&orphan, b"partial").unwrap();
+
+        let _db = Database::open(&db_root).unwrap();
+        assert!(!orphan.exists());
     }
 
     #[test]
@@ -1360,7 +1464,6 @@ mod tests {
         let db = init_encrypted_db(&db_root, "old-password");
         let h = db.blob_store.put(b"packed-secret").unwrap();
         db.repack().unwrap();
-        assert_eq!(loose_count(&db_root.join("blobs")), 0);
         assert!(db.rotate_encryption_key("new-password").unwrap() > 0);
         drop(db);
         // SAFETY: serialized via `encryption_test_lock`.
@@ -1395,11 +1498,8 @@ mod tests {
         let db = init_encrypted_db(&db_root, "old-password");
 
         let h = db.blob_store.put(b"victim").unwrap();
-        let blob_path = CasStore::new(db_root.join("blobs")).path_for(h);
-
-        // Overwrite the on-disk ciphertext with garbage that decrypts with
-        // neither old nor new key.
-        fs::write(&blob_path, b"this is not a valid envelope").unwrap();
+        // Stored ciphertext that decrypts with neither old nor new key.
+        CasStore::new(db_root.join("blobs")).damage(h);
 
         let err = db.rotate_encryption_key("new-password").unwrap_err();
         let msg = err.to_string();
@@ -1411,8 +1511,90 @@ mod tests {
 
     // ---------- repack / pack-aware reads ----------
 
-    fn loose_count(cas_root: &Path) -> usize {
-        crate::packstore::loose_objects(cas_root).unwrap().len()
+    fn pack_count(cas_root: &Path) -> usize {
+        crate::packstore::list_packs(cas_root).unwrap().len()
+    }
+
+    fn chunk(db: &Database, i: usize) -> Result<Hash> {
+        db.manifest_store
+            .put_manifest(&crate::manifest::ChunkManifest {
+                schema_version: crate::manifest::MANIFEST_SCHEMA_VERSION,
+                chunk_text: db.blob_store.put(format!("chunk {i}").as_bytes())?,
+                start: 0,
+                end: 1,
+                embedding: None,
+                metadata: None,
+            })
+    }
+
+    #[test]
+    fn a_batch_of_separate_puts_is_one_pack_a_store() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let db = Database::open(&root).unwrap();
+        let (blobs, objects) = (root.join("blobs"), root.join("objects"));
+        let before = (pack_count(&blobs), pack_count(&objects));
+
+        let commit = db
+            .batch(|| {
+                let manifests = (0..20).map(|i| chunk(&db, i)).collect::<Result<_>>()?;
+                // Staged, not yet a pack.
+                assert_eq!(pack_count(&blobs), before.0);
+                db.create_commit_at_head("main", "agent", "m", manifests)
+            })
+            .unwrap();
+        assert_eq!(pack_count(&blobs), before.0 + 1);
+        // The commit's refs each write what was staged before them.
+        assert!(pack_count(&objects) <= before.1 + 2);
+
+        let db = Database::open(&root).unwrap();
+        assert_eq!(db.refs.head_get("main").unwrap(), Some(commit));
+        let stored = db.commit_store.get_commit(commit).unwrap();
+        assert_eq!(stored.manifests.len(), 20);
+    }
+
+    #[test]
+    fn a_batch_that_fails_returns_its_error_and_keeps_what_it_stored() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let db = Database::open(&root).unwrap();
+        let mut stored = None;
+        let err = db
+            .batch(|| {
+                stored = Some(db.blob_store.put(b"kept")?);
+                Err::<(), _>(anyhow::anyhow!("stopped"))
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "stopped");
+        assert_eq!(db.blob_store.get(stored.unwrap()).unwrap(), b"kept");
+        // The thread is out of the batch: the next put is its own write.
+        let packs = pack_count(&root.join("blobs"));
+        db.blob_store.put(b"next").unwrap();
+        assert_eq!(pack_count(&root.join("blobs")), packs + 1);
+    }
+
+    #[test]
+    fn a_batch_refuses_what_removes_data() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let engine = crate::engine::Engine::open(&root).unwrap();
+        let db = engine.db();
+        let refused = |r: Result<()>| {
+            let err = r.unwrap_err().to_string();
+            assert!(err.contains("inside a write"), "{err}");
+        };
+        refused(db.batch(|| crate::gc::gc(db, true, crate::gc::MIN_GRACE).map(drop)));
+        refused(db.batch(|| db.rotate_encryption_key("new").map(drop)));
+        let opts = crate::erasure::EraseOptions {
+            reason: "test",
+            requested_by: None,
+            signer: None,
+        };
+        refused(db.batch(|| crate::erasure::erase_subject(&engine, "s", opts).map(drop)));
+        assert!(crate::gc::gc(db, true, crate::gc::MIN_GRACE).is_ok());
     }
 
     #[test]
@@ -1430,9 +1612,9 @@ mod tests {
 
         let summary = db.repack().unwrap();
         assert!(summary.packed_objects() > 0);
-        assert!(summary.reclaimed_loose() > 0);
-        assert_eq!(loose_count(&db_root.join("blobs")), 0);
-        assert_eq!(loose_count(&db_root.join("objects")), 0);
+        assert!(summary.merged_packs() > 1);
+        assert_eq!(pack_count(&db_root.join("blobs")), 1);
+        assert_eq!(pack_count(&db_root.join("objects")), 1);
 
         // Reopen and read everything back through the pack-aware path.
         let db2 = Database::open(&db_root).unwrap();
@@ -1446,7 +1628,95 @@ mod tests {
     }
 
     #[test]
-    fn put_after_repack_does_not_reloose_packed_object() {
+    fn a_write_is_one_pack_and_is_on_disk_before_its_ref() {
+        let tmp = TempDir::new().unwrap();
+        let db_root = tmp.path().join("neleus_db");
+        Database::init(&db_root).unwrap();
+        let db = Database::open(&db_root).unwrap();
+        let objects = db_root.join("objects");
+        db.create_commit_at_head("main", "agent", "first", vec![])
+            .unwrap();
+
+        let before = pack_count(&objects);
+        let _ = db.state_set_at_head("main", b"k", b"v").unwrap();
+        assert_eq!(pack_count(&objects), before + 1);
+        db.create_commit_at_head("main", "agent", "second", vec![])
+            .unwrap();
+        assert_eq!(pack_count(&objects), before + 2);
+
+        // Inside a batch still open, another handle follows the refs to
+        // objects it can read: the pack was written ahead of each ref.
+        crate::atomic::batched(|| {
+            let _ = db.state_set_at_head("main", b"k", b"v2")?;
+            let commit = db.create_commit_at_head("main", "agent", "third", vec![])?;
+            let other = Database::open(&db_root)?;
+            assert_eq!(other.refs.head_get("main")?, Some(commit));
+            assert_eq!(other.commit_store.get_commit(commit)?.message, "third");
+            let root = other.resolve_state_root("main")?;
+            assert_eq!(other.state_store.get(root, b"k")?, Some(b"v2".to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_commit_refuses_a_manifest_another_writer_has_only_staged() {
+        let tmp = TempDir::new().unwrap();
+        let db_root = tmp.path().join("neleus_db");
+        Database::init(&db_root).unwrap();
+        let db = Database::open(&db_root).unwrap();
+        let (staged, seen) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let writer = &db;
+            s.spawn(move || {
+                crate::atomic::batched(|| {
+                    let tag = crate::manifest::MANIFEST_TAG;
+                    staged.send(writer.object_store.put_typed_bytes(tag, b"m")?)?;
+                    wait.recv()?;
+                    Ok(())
+                })
+                .unwrap();
+            });
+            let manifest = seen.recv().unwrap();
+            let err = db
+                .create_commit_at_head("main", "agent", "early", vec![manifest])
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("not a stored manifest"),
+                "{err:#}"
+            );
+            go.send(()).unwrap();
+        });
+    }
+
+    #[test]
+    fn opening_a_store_again_adds_no_pack() {
+        let tmp = TempDir::new().unwrap();
+        let db_root = tmp.path().join("neleus_db");
+        Database::init(&db_root).unwrap();
+        let db = Database::open(&db_root).unwrap();
+        db.create_commit_at_head("main", "agent", "first", vec![])
+            .unwrap();
+        // Past the age a stored copy is reused at, so a put would store again.
+        let old = std::time::SystemTime::now() - Duration::from_secs(600);
+        for pack in fs::read_dir(db_root.join("objects").join("pack")).unwrap() {
+            let pack = fs::File::options()
+                .write(true)
+                .open(pack.unwrap().path())
+                .unwrap();
+            pack.set_modified(old).unwrap();
+        }
+        let before = pack_count(&db_root.join("objects"));
+
+        let again = Database::open(&db_root).unwrap();
+        let empty = again.state_store.empty_root().unwrap();
+        assert!(again.object_store.exists(empty));
+        assert_eq!(pack_count(&db_root.join("objects")), before);
+    }
+
+    #[test]
+    fn a_put_soon_after_a_repack_adds_no_pack() {
         let tmp = TempDir::new().unwrap();
         let db_root = tmp.path().join("neleus_db");
         Database::init(&db_root).unwrap();
@@ -1455,12 +1725,10 @@ mod tests {
         let blob = db.blob_store.put(b"dup").unwrap();
         db.repack().unwrap();
 
-        // A fresh handle sees the pack; re-putting identical content must not
-        // recreate a loose file (exists() is pack-aware).
         let db2 = Database::open(&db_root).unwrap();
         let again = db2.blob_store.put(b"dup").unwrap();
         assert_eq!(again, blob);
-        assert_eq!(loose_count(&db_root.join("blobs")), 0);
+        assert_eq!(pack_count(&db_root.join("blobs")), 1);
     }
 
     #[test]

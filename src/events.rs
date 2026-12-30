@@ -192,6 +192,8 @@ pub fn append(db_root: &Path, kind: &str, data: Value) -> Result<Event> {
     if created {
         crate::atomic::maybe_sync_dir(&dir)?;
     }
+    // The log is evidence: on the device before anything acts on the entry.
+    crate::atomic::flush()?;
     Ok(event)
 }
 
@@ -256,6 +258,21 @@ pub fn verify(db_root: &Path) -> Result<u64> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn an_entry_is_flushed_inside_a_batch() {
+        use crate::atomic::{Flush, take_trace};
+        let tmp = TempDir::new().unwrap();
+        append(tmp.path(), "first", json!({})).unwrap();
+        take_trace();
+        crate::atomic::batched(|| {
+            append(tmp.path(), "refused", json!({}))?;
+            assert_eq!(take_trace(), [Flush::Barrier, Flush::Full]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(take_trace(), []);
+    }
 
     #[test]
     fn tip_survives_an_entry_larger_than_the_tail_window() {

@@ -103,7 +103,7 @@ def _raise_http(status: int, path: str, detail: str) -> None:
 
 
 def _parse_conn_str(conn: str) -> tuple[str, Optional[str]]:
-    """neleus://[<token>@]<host>[:<port>] -> (base_url, token). `neleuss://` = TLS."""
+    """neleus://[<token>@]<host>[:<port>][/<path>] -> (base_url, token). `neleuss://` = TLS."""
     if conn.startswith("neleuss://"):
         proto, rest = "https", conn[len("neleuss://"):]
     elif conn.startswith("neleus://"):
@@ -117,9 +117,11 @@ def _parse_conn_str(conn: str) -> tuple[str, Optional[str]]:
     if "@" in rest:
         token, rest = rest.split("@", 1)
         token = token or None
-    if ":" not in rest:
-        rest = f"{rest}:{DEFAULT_PORT}"
-    return f"{proto}://{rest}", token
+    host, slash, path = rest.partition("/")
+    # A bracketed IPv6 address holds colons of its own.
+    if ("]:" if host.startswith("[") else ":") not in host:
+        host = f"{host}:{DEFAULT_PORT}"
+    return f"{proto}://{host}{slash}{path}", token
 
 
 def _split(text: str, size: int, overlap: int) -> list[str]:

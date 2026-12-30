@@ -1,8 +1,8 @@
 # neleus-client
 
-Rust HTTP client for a `neleus-db serve` instance. std-only, `http://` only;
-terminate TLS in a proxy. For in-process use, depend on `neleus-db` and use
-`neleus_db::Engine`.
+Rust HTTP client for a `neleus-db serve` instance, over `http://` or
+`https://`. Blocking sockets, no async runtime. For in-process use, depend on
+`neleus-db` and use `neleus_db::Engine`.
 
 ```toml
 [dependencies]
@@ -33,7 +33,35 @@ Methods: `health`, `blob_put`, `blob_put_at`, `blob_get`, `put_document`, `commi
 Options, chained on the client: `with_server_key` (check each search
 receipt), `with_client_key` (sign each search), `with_verifier` (path to
 `neleus-verify`; default `$NELEUS_VERIFY`, else `PATH`),
-`with_embedder` (store a vector per chunk and embed each query).
+`with_embedder` (store a vector per chunk and embed each query),
+`with_ca_file` (trust the CA certificates in a PEM file as well).
+
+## URLs and TLS
+
+`Client::new` and `Client::with_timeout` take an `http://` or `https://`
+base URL, or a connection string; `Client::connect` takes a connection
+string only. A path in the base URL is kept in front of every route. The
+timeout covers connecting as well as each read and write.
+
+- `neleus://[token@]host[:port]` is plain HTTP.
+- `neleuss://[token@]host[:port]` is HTTPS.
+
+The default port is 7117 for a connection string, 80 for `http://` and 443
+for `https://`. A token passed as an argument wins over the one in the string.
+
+HTTPS is TLS 1.3 only, through rustls with the aws-lc-rs provider.
+
+- Roots: the server's certificate must chain to the operating system's root
+  store (read with `rustls-native-certs`, so `SSL_CERT_FILE` and
+  `SSL_CERT_DIR` replace it when set) or to a CA added with `with_ca_file`,
+  and must name the host in the URL. There is no switch to skip the check.
+- Key exchange: the client prefers the post-quantum hybrid X25519MLKEM768 and
+  falls back to a classical group when the server lacks it.
+- Certificates: a public CA signs with RSA or ECDSA, so the proof of the
+  server's identity is not post-quantum even when the key exchange is.
+
+HTTPS is the default cargo feature `tls`. With `default-features = false` the
+crate builds without rustls and an `https://` URL returns an error.
 
 Test: `cargo build --bin neleus-verify` in the repo root, then `cargo test`
 here (starts an in-process server).

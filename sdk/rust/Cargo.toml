@@ -10,17 +10,29 @@ repository = "https://github.com/auralshin/neleus-db"
 # Standalone client: talks to `neleus-db serve` over HTTP. For the embedded,
 # in-process engine, depend on the `neleus-db` crate directly instead.
 #
-# Hand-rolled std-only HTTP (no tokio, no reqwest), consistent with the
-# server's "no in-process TLS" stance: speak http:// to a TLS-terminating
-# proxy or an SSH tunnel for untrusted networks.
+# Hand-rolled blocking HTTP (no tokio, no reqwest). The default `tls` feature
+# adds https:// through rustls: TLS 1.3 only, roots from the operating
+# system's store plus `Client::with_ca_file`. Without it the crate is
+# http:// only.
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "dep:rustls-native-certs"]
+
 [dependencies]
 # Signs search requests (FIPS 204); its getrandom feature supplies nonces.
 ml-dsa = "0.1.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# No `tls12` feature, so TLS 1.3 only. The provider's default key exchange
+# list puts the post-quantum hybrid X25519MLKEM768 first; a public CA
+# certificate's own signature is RSA or ECDSA, not post-quantum.
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
 
 # Integration tests spin up an in-process `neleus-db serve` and drive the
 # client against it. Only pulled in for `cargo test`.
 [dev-dependencies]
 neleus-db = { path = "../.." }
 tempfile = "3"
+# Mints the CA and leaf certificates the TLS tests serve.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

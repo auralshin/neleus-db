@@ -307,7 +307,10 @@ pub fn html(report: &Report) -> Result<String> {
         body.push_str("</section>");
     }
     if shown.get() > PAGE_CAP {
-        bail!("the report's content is larger than {} MiB", PAGE_CAP >> 20);
+        bail!(
+            "bad request: the report's content is larger than {} MiB",
+            PAGE_CAP >> 20
+        );
     }
     let record = serde_json::to_string(report)?.replace("</", "<\\/");
     Ok(format!(

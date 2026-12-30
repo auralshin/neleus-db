@@ -65,7 +65,18 @@ fn audited_search_is_exportable_verifiable_and_survives_gc() {
     assert_eq!(report.retrievals, 1);
 
     // A recorded retrieval is reachable, so collection must not reclaim it.
-    neleus_db::gc::gc(engine.db(), true, Duration::from_secs(0)).unwrap();
+    // Packs older than the grace, so only reachability keeps it.
+    let old = std::time::SystemTime::now() - Duration::from_secs(7200);
+    for store in ["objects", "blobs"] {
+        for pack in std::fs::read_dir(engine.db().root.join(store).join("pack")).unwrap() {
+            let pack = std::fs::File::options()
+                .write(true)
+                .open(pack.unwrap().path())
+                .unwrap();
+            pack.set_modified(old).unwrap();
+        }
+    }
+    neleus_db::gc::gc(engine.db(), true, neleus_db::gc::MIN_GRACE).unwrap();
     assert!(
         engine.db().object_store.exists(qm),
         "gc reclaimed a committed audit record"

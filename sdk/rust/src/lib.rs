@@ -118,26 +118,24 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
         .flatten()
 }
 
-// neleus://[token@]host[:port] -> (http base url, token); default port 7117.
+// neleus://[token@]host[:port][/path] -> (base url, token); neleuss:// is https; default port 7117.
 fn parse_conn_str(conn: &str) -> Result<(String, Option<String>), Error> {
-    let rest = conn.strip_prefix("neleus://").ok_or_else(|| {
-        if conn.starts_with("neleuss://") {
-            Error::Url("neleuss:// (TLS) needs a proxy; this client is http-only".into())
-        } else {
-            Error::Url(format!("not a neleus:// connection string: {conn}"))
-        }
-    })?;
+    let (scheme, rest) = match conn.strip_prefix("neleuss://") {
+        Some(rest) => ("https", rest),
+        None => (
+            "http",
+            conn.strip_prefix("neleus://")
+                .ok_or_else(|| Error::Url(format!("not a neleus:// connection string: {conn}")))?,
+        ),
+    };
     let rest = rest.trim_end_matches('/');
     let (token, hostport) = match rest.split_once('@') {
         Some((t, h)) => ((!t.is_empty()).then(|| t.to_string()), h),
         None => (None, rest),
     };
-    let hostport = if hostport.contains(':') {
-        hostport.to_string()
-    } else {
-        format!("{hostport}:7117")
-    };
-    Ok((format!("http://{hostport}"), token))
+    let (host, path) = hostport.split_at(hostport.find('/').unwrap_or(hostport.len()));
+    let host = http::with_port(host, 7117);
+    Ok((format!("{scheme}://{host}{path}"), token))
 }
 
 /// Texts in, one vector each out, in order.
@@ -200,16 +198,29 @@ impl Client {
         self
     }
 
-    /// Build from a `neleus://[token@]host[:port]` string. `neleuss://` is
-    /// rejected: this client is http-only, so terminate TLS in a proxy.
+    /// Build from a `neleus://[token@]host[:port]` string; `neleuss://` is
+    /// the same over HTTPS.
     pub fn connect(conn_str: &str) -> Result<Self, Error> {
         let (url, token) = parse_conn_str(conn_str)?;
         Ok(Self::new(&url, token))
     }
 
+    /// Also trust the CA certificates in this PEM file for `https://` URLs.
+    #[cfg(feature = "tls")]
+    pub fn with_ca_file(mut self, pem: &Path) -> Result<Self, Error> {
+        self.http.add_ca_file(pem)?;
+        Ok(self)
+    }
+
+    /// `url` is an `http://` or `https://` base URL or a connection string,
+    /// whose token is used when `token` is `None`.
     pub fn with_timeout(url: &str, token: Option<String>, timeout: Duration) -> Self {
+        let (url, token) = match parse_conn_str(url) {
+            Ok((url, parsed)) => (url, token.or(parsed)),
+            Err(_) => (url.to_string(), token),
+        };
         Self {
-            http: Http::new(url, token, timeout),
+            http: Http::new(&url, token, timeout),
             client_key: None,
             server_key: None,
             verifier: std::env::var_os("NELEUS_VERIFY")
@@ -513,8 +524,8 @@ pub struct Run<'a> {
     agent_id: Option<String>,
     prompt: Option<String>,
     system_prompt: Option<String>,
-    inputs: Vec<String>,
-    outputs: Vec<String>,
+    inputs: Vec<Vec<u8>>,
+    outputs: Vec<Vec<u8>>,
     retrieved: Vec<String>,
     message: Option<String>,
     trace_id: Option<String>,
@@ -544,14 +555,14 @@ impl Run<'_> {
         self.retrieved.extend_from_slice(hashes);
         self
     }
-    /// Stored for the head set so far: call `head` first.
+    /// Uploaded by `commit`, for the run's head.
     pub fn input(mut self, content: &[u8]) -> Result<Self, Error> {
-        self.inputs.push(self.client.blob_put_at(&self.head, content)?);
+        self.inputs.push(content.to_vec());
         Ok(self)
     }
-    /// Stored for the head set so far: call `head` first.
+    /// Uploaded by `commit`, for the run's head.
     pub fn output(mut self, content: &[u8]) -> Result<Self, Error> {
-        self.outputs.push(self.client.blob_put_at(&self.head, content)?);
+        self.outputs.push(content.to_vec());
         Ok(self)
     }
     pub fn message(mut self, msg: &str) -> Self {
@@ -592,6 +603,11 @@ impl Run<'_> {
     }
 
     pub fn commit(self) -> Result<serde_json::Value, Error> {
+        let put = |blobs: &[Vec<u8>]| -> Result<Vec<String>, Error> {
+            let put = |b: &Vec<u8>| self.client.blob_put_at(&self.head, b);
+            blobs.iter().map(put).collect()
+        };
+        let (inputs, outputs) = (put(&self.inputs)?, put(&self.outputs)?);
         self.client.post(
             "/v1/runs",
             &json!({
@@ -600,8 +616,8 @@ impl Run<'_> {
                 "provider": self.provider,
                 "prompt": self.prompt.unwrap_or_default(),
                 "system_prompt": self.system_prompt,
-                "inputs": self.inputs,
-                "outputs": self.outputs,
+                "inputs": inputs,
+                "outputs": outputs,
                 "retrieved_chunks": self.retrieved,
                 "tool_calls": self.tool_calls,
                 "usage": self.usage,
@@ -612,5 +628,68 @@ impl Run<'_> {
                 "commit": true,
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn new_takes_a_conn_str_and_the_argument_token_wins() {
+        for (arg, sent) in [(None, "tok"), (Some("arg"), "arg")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let conn = format!("neleus://tok@{}", listener.local_addr().unwrap());
+            let peer = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = [0u8; 1024];
+                let n = stream.read(&mut seen).unwrap();
+                let answer = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
+                stream.write_all(answer.as_bytes()).unwrap();
+                String::from_utf8_lossy(&seen[..n]).into_owned()
+            });
+            Client::new(&conn, arg.map(str::to_string))
+                .health()
+                .unwrap();
+            let request = peer.join().unwrap();
+            let header = format!("\r\nauthorization: Bearer {sent}\r\n");
+            assert!(request.contains(&header), "{request}");
+        }
+    }
+
+    #[test]
+    fn conn_str_gives_url_and_token() {
+        let parse = |s| parse_conn_str(s).unwrap();
+        assert_eq!(
+            parse("neleuss://tok@db.example:8443"),
+            ("https://db.example:8443".into(), Some("tok".into()))
+        );
+        assert_eq!(
+            parse("neleuss://db.example/"),
+            ("https://db.example:7117".into(), None)
+        );
+        assert_eq!(
+            parse("neleus://@db.example"),
+            ("http://db.example:7117".into(), None)
+        );
+        // The port goes on the host, not after a path.
+        assert_eq!(
+            parse("neleuss://tok@db.example/base"),
+            ("https://db.example:7117/base".into(), Some("tok".into()))
+        );
+        assert_eq!(
+            parse("neleus://db.example:9000/base/"),
+            ("http://db.example:9000/base".into(), None)
+        );
+        // A bare IPv6 address has colons and still no port.
+        assert_eq!(parse("neleus://[::1]"), ("http://[::1]:7117".into(), None));
+        assert_eq!(
+            parse("neleuss://tok@[2001:db8::1]:9/base"),
+            ("https://[2001:db8::1]:9/base".into(), Some("tok".into()))
+        );
+        assert!(parse_conn_str("https://db.example").is_err());
     }
 }

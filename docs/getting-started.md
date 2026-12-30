@@ -65,6 +65,10 @@ ndb proof chunk --head main --chunk <chunk-hash> --include-content --out hit.pro
 ndb proof verify-chunk hit.proof
 ```
 
+The proof file is all a verifier needs. `proof verify-chunk` opens no
+database, and `neleus-verify --chunk-proof hit.proof` runs the same check
+from the standalone binary.
+
 ## 5. Sign commits and checkpoints
 
 ```bash
@@ -89,7 +93,7 @@ ndb serve --open                            # http://127.0.0.1:7117/
 ```
 
 On loopback, `serve` prints a temporary admin token and a `neleus://` connection
-string for the SDKs. For apps and CI, mint a key:
+string for the SDKs (`neleuss://` when it serves TLS). For apps and CI, mint a key:
 
 ```bash
 ndb auth add-key --id ci --role writer      # token printed once
@@ -98,7 +102,9 @@ curl -H "Authorization: Bearer nlk_..." \
      http://127.0.0.1:7117/v1/search
 ```
 
-Binding a non-loopback address needs `--allow-remote` and a TLS proxy in front.
+Binding a non-loopback address needs `--allow-remote` and TLS: pass
+`--tls-cert` and `--tls-key`, or `--tls-proxy` when a proxy in front
+terminates it.
 See [http-api.md](http-api.md) and [policy.md](policy.md).
 
 ## 8. Export an audit bundle

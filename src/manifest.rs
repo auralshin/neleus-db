@@ -404,27 +404,29 @@ impl ManifestStore {
         created_at: Option<u64>,
         metadata: Option<ChunkMetadata>,
     ) -> Result<Hash> {
-        let original = blob_store.put(input_bytes)?;
-        let chunks = chunk_fixed(input_bytes, chunking.chunk_size, chunking.overlap)?;
+        crate::atomic::batched(|| {
+            let original = blob_store.put(input_bytes)?;
+            let chunks = chunk_fixed(input_bytes, chunking.chunk_size, chunking.overlap)?;
 
-        // Bulk path: parallel hash/encrypt, pack-first write.
-        let chunk_hashes = blob_store.put_many(chunks)?;
+            // Bulk path: parallel hash/encrypt, pack-first write.
+            let chunk_hashes = blob_store.put_many(chunks)?;
 
-        let created_at = match created_at {
-            Some(t) => t,
-            None => now_unix()?,
-        };
-        let doc = DocManifest {
-            schema_version: MANIFEST_SCHEMA_VERSION,
-            source,
-            created_at,
-            chunking,
-            chunks: chunk_hashes,
-            original,
-            metadata: metadata.filter(|m| !m.is_empty()),
-            embeddings: None,
-        };
-        self.put_manifest(&doc)
+            let created_at = match created_at {
+                Some(t) => t,
+                None => now_unix()?,
+            };
+            let doc = DocManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                source,
+                created_at,
+                chunking,
+                chunks: chunk_hashes,
+                original,
+                metadata: metadata.filter(|m| !m.is_empty()),
+                embeddings: None,
+            };
+            self.put_manifest(&doc)
+        })
     }
 
     /// Store a document the caller already cut into `chunks`. `embeddings`,
@@ -454,27 +456,29 @@ impl ManifestStore {
                 ));
             }
         }
-        let original = blob_store.put(original)?;
-        let chunks = blob_store.put_many(chunks)?;
-        let embeddings = embeddings
-            .map(|vectors| {
-                let blobs = vectors.iter().map(crate::canonical::to_cbor);
-                blob_store.put_many(blobs.collect::<Result<_>>()?)
+        crate::atomic::batched(|| {
+            let original = blob_store.put(original)?;
+            let chunks = blob_store.put_many(chunks)?;
+            let embeddings = embeddings
+                .map(|vectors| {
+                    let blobs = vectors.iter().map(crate::canonical::to_cbor);
+                    blob_store.put_many(blobs.collect::<Result<_>>()?)
+                })
+                .transpose()?;
+            self.put_manifest(&DocManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                source,
+                created_at: now_unix()?,
+                chunking: ChunkingSpec {
+                    method: "provided".into(),
+                    chunk_size: 0,
+                    overlap: 0,
+                },
+                chunks,
+                original,
+                metadata: metadata.filter(|m| !m.is_empty()),
+                embeddings,
             })
-            .transpose()?;
-        self.put_manifest(&DocManifest {
-            schema_version: MANIFEST_SCHEMA_VERSION,
-            source,
-            created_at: now_unix()?,
-            chunking: ChunkingSpec {
-                method: "provided".into(),
-                chunk_size: 0,
-                overlap: 0,
-            },
-            chunks,
-            original,
-            metadata: metadata.filter(|m| !m.is_empty()),
-            embeddings,
         })
     }
 }

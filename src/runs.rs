@@ -28,7 +28,7 @@ const MAX_LIST: u64 = 1000;
 /// Bytes of one blob returned by `show`.
 const TEXT_CAP: usize = 64 * 1024;
 const FIXTURE_CAP: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
-const INFO_CACHE_CAP: usize = 200_000;
+const INFO_CACHE_CAP: usize = if cfg!(test) { 4 } else { 200_000 };
 const MAX_CORPUS_WALK: usize = 10_000;
 const MAX_LESSON_RUNS: usize = 16;
 
@@ -70,30 +70,64 @@ struct Probe {
     dataset: Option<IgnoredAny>,
 }
 
-/// The lists a manifest joins when `head` first commits it.
-pub(crate) fn lists_for(db: &Database, head: &str, bytes: &[u8]) -> Vec<String> {
+/// The lists manifest `hash` joins when `head` first commits it. A run or
+/// dataset made on another head is refused.
+pub(crate) fn lists_for(
+    db: &Database,
+    head: &str,
+    hash: Hash,
+    bytes: &[u8],
+) -> Result<Vec<String>> {
     let Ok(probe) = from_cbor::<Probe>(bytes) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if probe.model.is_some()
         && let Some(run) = exact::<RunManifest>(bytes)
     {
-        if foreign(&db.blob_store.for_head(head), &run) {
-            return Vec::new();
+        let blobs = db.blob_store.for_head(head);
+        // Checked while the prompt is stored: an erased run shows no owner.
+        let other = foreign(&blobs, &run) || own(&blobs, run.prompt).is_none();
+        // A blob stored on its own is nobody's until a commit names it.
+        let gone = db.blob_store.gone(&crate::erasure::content_blobs(&run))?;
+        if other || gone.is_some() {
+            let held = match db.refs.head_get(head)? {
+                Some(tip) => on_head(db, db.commit_store.get_commit(tip)?.state_root, hash)?,
+                None => false,
+            };
+            if held {
+                return Ok(Vec::new());
+            }
+            match gone {
+                Some(blob) if !other => bail!(
+                    "bad request: run {hash} names blob {blob}, which an erasure took; \
+                     store its content again"
+                ),
+                _ => bail!("bad request: run {hash} was not written for head '{head}'"),
+            }
         }
         let mut out = vec![RUNS.to_string()];
         out.extend(run.trace_id.as_deref().map(trace_list));
-        return out;
+        return Ok(out);
     }
     if probe.label.is_some()
         && let Some(outcome) = exact::<OutcomeManifest>(bytes)
     {
-        return vec![label_list(outcome.run)];
+        return Ok(vec![label_list(outcome.run)]);
     }
-    if probe.dataset.is_some() && exact::<DatasetManifest>(bytes).is_some() {
-        return vec![DATASETS.to_string()];
+    if probe.dataset.is_some()
+        && let Some(set) = exact::<DatasetManifest>(bytes)
+    {
+        // Its runs cannot vouch for an empty dataset; the commit it was cut at can.
+        let here = match db.refs.head_get(head)? {
+            Some(tip) => set.commit == tip || crate::sync::is_ancestor(db, set.commit, tip)?,
+            None => false,
+        };
+        if !here {
+            bail!("bad request: dataset {hash} was not made on head '{head}'");
+        }
+        return Ok(vec![DATASETS.to_string()]);
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 /// Content of a blob written in `blobs`' namespace. Hashes a caller names are
@@ -319,25 +353,54 @@ pub fn record(
         Some(tip) if skip_known => Some(db.commit_store.get_commit(tip)?.state_root),
         _ => None,
     };
-    let mut all = Vec::with_capacity(runs.len());
-    let mut fresh = Vec::new();
-    for run in runs {
-        let hash = db.manifest_store.put_manifest(run)?;
-        all.push(hash);
-        let known = match root {
-            Some(root) => on_head(db, root, hash)?,
-            None => false,
-        };
-        if !known && !fresh.contains(&hash) {
-            fresh.push(hash);
+    crate::atomic::batched(|| {
+        let mut all = Vec::with_capacity(runs.len());
+        let mut fresh = Vec::new();
+        for run in runs {
+            let hash = db.manifest_store.put_manifest(run)?;
+            all.push(hash);
+            let known = match root {
+                Some(root) => on_head(db, root, hash)?,
+                None => false,
+            };
+            if !known && !fresh.contains(&hash) {
+                fresh.push(hash);
+            }
         }
-    }
-    let commit = if fresh.is_empty() {
-        None
-    } else {
-        Some(engine.commit(head, author, message, fresh)?)
-    };
-    Ok((all, commit))
+        let commit = if fresh.is_empty() {
+            None
+        } else {
+            Some(engine.commit(head, author, message, fresh)?)
+        };
+        Ok((all, commit))
+    })
+}
+
+/// [`build`] a run and [`record`] it, or with `"commit": false` list it as
+/// staged, as one write: an erasure sees its blobs and its commit or
+/// listing, or neither.
+pub fn put(
+    engine: &Engine,
+    head: &str,
+    author: &str,
+    v: &Value,
+    now: u64,
+) -> Result<(Hash, Option<Hash>)> {
+    let db = engine.db();
+    crate::atomic::batched(|| {
+        let run = build(db, head, v, now)?;
+        if !v.get("commit").and_then(Value::as_bool).unwrap_or(true) {
+            let hash = db.manifest_store.put_manifest(&run)?;
+            db.refs.stage(hash, head)?;
+            return Ok((hash, None));
+        }
+        let message = match v.get("message").and_then(Value::as_str) {
+            Some(m) => m.to_string(),
+            None => format!("{} run", run.model),
+        };
+        let (hashes, commit) = record(engine, head, author, &message, &[run], false)?;
+        Ok((hashes[0], commit))
+    })
 }
 
 /// Put a label on a run the head holds.
@@ -449,12 +512,12 @@ impl View {
         Ok(labels)
     }
 
-    fn covered(&self, lo: u64, hi: u64, total: u64) -> Value {
+    fn covered(&self, lo: u64, total: u64) -> Value {
         json!({
             "commit": self.commit.map(|c| c.to_string()),
             "runs_at_commit": total,
             "from_seq": lo,
-            "to_seq": hi,
+            "to_seq": total,
         })
     }
 }
@@ -469,6 +532,14 @@ pub struct Info {
     chunks: Vec<Hash>,
 }
 
+/// Runs read so far, by hash.
+#[derive(Default)]
+pub struct Cache {
+    runs: HashMap<Hash, Arc<Info>>,
+    /// Size at which the runs no query holds are next dropped.
+    full_at: usize,
+}
+
 fn call_key(c: &ToolCallRef) -> Option<(&str, Hash)> {
     c.input.map(|i| (c.tool.as_str(), i))
 }
@@ -478,6 +549,7 @@ fn info(engine: &Engine, view: &View, hash: Hash) -> Result<Arc<Info>> {
         .run_cache()
         .read()
         .expect("run cache poisoned")
+        .runs
         .get(&hash)
         && i.scope == view.scope
     {
@@ -537,17 +609,40 @@ fn info(engine: &Engine, view: &View, hash: Hash) -> Result<Arc<Info>> {
         chunks,
     });
     let mut cache = engine.run_cache().write().expect("run cache poisoned");
-    if cache.len() >= INFO_CACHE_CAP {
-        cache.clear();
+    if cache.runs.len() >= cache.full_at.max(INFO_CACHE_CAP) {
+        // A query over more runs than the cap holds them, so it finds them again.
+        cache.runs.retain(|_, held| Arc::strong_count(held) > 1);
+        cache.full_at = 2 * cache.runs.len();
     }
-    cache.insert(hash, Arc::clone(&made));
+    cache.runs.insert(hash, Arc::clone(&made));
     Ok(made)
+}
+
+/// `info` of each run, reading those not cached side by side.
+fn infos(engine: &Engine, view: &View, runs: &[Hash]) -> Result<Vec<Arc<Info>>> {
+    let cached: Vec<Option<Arc<Info>>> = {
+        let cache = engine.run_cache().read().expect("run cache poisoned");
+        let hit = |h| cache.runs.get(h).filter(|i| i.scope == view.scope);
+        let hit = |h| hit(h).cloned();
+        runs.iter().map(hit).collect()
+    };
+    let missing = runs.iter().zip(&cached).filter(|(_, c)| c.is_none());
+    let missing: Vec<Hash> = missing.map(|(h, _)| *h).collect();
+    let mut read = crate::par::parallel_map(missing, |h| info(engine, view, h)).into_iter();
+    let filled = cached.into_iter().map(|c| match c {
+        Some(i) => Ok(i),
+        None => read.next().expect("one read per miss"),
+    });
+    filled.collect()
 }
 
 struct Row {
     seq: u64,
     hash: Hash,
+    /// When it was committed.
     at: u64,
+    /// When it happened: the run's own start, capped at `at`.
+    step: u64,
     info: Arc<Info>,
     /// A call here repeats one in another run of the same trace.
     repeats_in_trace: bool,
@@ -677,8 +772,6 @@ impl Filter {
             && is(&self.kind, &run.kind)
             && is(&self.origin, &run.origin)
             && is(&self.delegated_from, &run.delegated_from)
-            && self.from.is_none_or(|t| row.at >= t)
-            && self.to.is_none_or(|t| row.at <= t)
             && self
                 .tool
                 .as_ref()
@@ -738,42 +831,44 @@ fn content_blobs(run: &RunManifest) -> Vec<Hash> {
     v
 }
 
-/// Every matching run, oldest first, with the numbers examined and the
-/// list's length.
-fn collect(engine: &Engine, view: &View, f: &Filter) -> Result<(Vec<Row>, u64, u64, u64)> {
+/// Every matching run in the order committed, with the first number examined
+/// and the list's length.
+fn collect(engine: &Engine, view: &View, f: &Filter) -> Result<(Vec<Row>, u64, u64)> {
     let db = engine.db();
     let trace = f.trace.as_deref().map(trace_list);
     let list = trace.as_deref().unwrap_or(RUNS);
     let total = view.len(db, list)?;
-    // Recorded times never decrease along a list, so the window is a range.
-    let first_at = |t: u64| -> Result<u64> {
-        let (mut lo, mut hi) = (0, total);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
+    // Recorded times never decrease along a list and a step is never later
+    // than its record, so nothing recorded before `from` can match. A step
+    // before `to` can be recorded at any later time.
+    let mut lo = 0;
+    if let Some(t) = f.from {
+        let mut end = total;
+        while lo < end {
+            let mid = lo + (end - lo) / 2;
             if view.at(db, list, mid)?.1 < t {
                 lo = mid + 1;
             } else {
-                hi = mid;
+                end = mid;
             }
         }
-        Ok(lo)
-    };
-    let lo = match f.from {
-        Some(t) => first_at(t)?,
-        None => 0,
-    };
-    let hi = match f.to {
-        Some(t) => first_at(t.saturating_add(1))?,
-        None => total,
-    };
+    }
+    let listed = (lo..total).map(|seq| view.at(db, list, seq));
+    let listed = listed.collect::<Result<Vec<_>>>()?;
+    let hashes: Vec<Hash> = listed.iter().map(|(hash, _)| *hash).collect();
     let mut rows = Vec::new();
-    for seq in lo..hi {
-        let (hash, at) = view.at(db, list, seq)?;
+    for ((seq, (hash, at)), info) in (lo..total).zip(listed).zip(infos(engine, view, &hashes)?) {
+        let step = info.run.started_at.min(at);
+        // Left out here, so repeats are counted inside the window only.
+        if f.from.is_some_and(|t| step < t) || f.to.is_some_and(|t| step > t) {
+            continue;
+        }
         rows.push(Row {
             seq,
             hash,
             at,
-            info: info(engine, view, hash)?,
+            step,
+            info,
             repeats_in_trace: false,
         });
     }
@@ -806,7 +901,7 @@ fn collect(engine: &Engine, view: &View, f: &Filter) -> Result<(Vec<Row>, u64, u
             kept.push(row);
         }
     }
-    Ok((kept, lo, hi, total))
+    Ok((kept, lo, total))
 }
 
 fn row_json(db: &Database, view: &View, row: &Row) -> Result<Value> {
@@ -849,27 +944,32 @@ fn row_json(db: &Database, view: &View, row: &Row) -> Result<Value> {
     }))
 }
 
-/// `{from?, to?, trace?, <filters>, limit?, after?, order?}` -> matching runs,
+/// `{from?, to?, trace?, <filters>, limit?, after?, order?}` -> matching runs
+/// by when each happened,
 /// newest first unless `order` is `"asc"`.
 pub fn list(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
     let db = engine.db();
     let view = View::open(db, head, v)?;
-    let (mut rows, lo, hi, total) = collect(engine, &view, &Filter::parse(v)?)?;
+    let (mut rows, lo, total) = collect(engine, &view, &Filter::parse(v)?)?;
     let matched = rows.len();
-    let asc = v.get("order").and_then(Value::as_str) == Some("asc");
-    if !asc {
+    rows.sort_by_key(|r| (r.step, r.seq));
+    if v.get("order").and_then(Value::as_str) != Some("asc") {
         rows.reverse();
     }
     // `after` is the `seq` of the last row of the previous page.
     if let Some(cursor) = opt_u64(v, "after")? {
-        rows.retain(|r| if asc { r.seq > cursor } else { r.seq < cursor });
+        let last = rows
+            .iter()
+            .position(|r| r.seq == cursor)
+            .ok_or_else(|| anyhow!("bad request: 'after' is not the seq of a matching run"))?;
+        rows.drain(..=last);
     }
     let limit = opt_u64(v, "limit")?.unwrap_or(100).clamp(1, MAX_LIST) as usize;
     let more = rows.len() > limit;
     rows.truncate(limit);
     Ok(json!({
         "head": head,
-        "covered": view.covered(lo, hi, total),
+        "covered": view.covered(lo, total),
         "matched": matched,
         "more": more,
         "runs": rows.iter().map(|r| row_json(db, &view, r)).collect::<Result<Vec<_>>>()?,
@@ -882,7 +982,8 @@ pub fn list(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
 pub fn export(engine: &Engine, head: &str, v: &Value) -> Result<Vec<u8>> {
     let db = engine.db();
     let view = View::open(db, head, v)?;
-    let (rows, ..) = collect(engine, &view, &Filter::parse(v)?)?;
+    let (mut rows, ..) = collect(engine, &view, &Filter::parse(v)?)?;
+    rows.sort_by_key(|r| (r.step, r.seq));
     let content = v.get("content").and_then(Value::as_bool).unwrap_or(false);
     let mut out = Vec::new();
     for row in &rows {
@@ -1005,7 +1106,7 @@ pub fn stats(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
     let db = engine.db();
     let view = View::open(db, head, v)?;
     let filter = Filter::parse(v)?;
-    let (rows, lo, hi, total) = collect(engine, &view, &filter)?;
+    let (rows, lo, total) = collect(engine, &view, &filter)?;
     let group_by = opt_str(v, "group_by")?;
     let bucket = opt_u64(v, "bucket")?.filter(|b| *b > 0);
     let mut totals = Tally::default();
@@ -1047,7 +1148,7 @@ pub fn stats(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
             Some(other) => bail!("bad request: cannot group by '{other}'"),
         };
         for name in keys {
-            let start = bucket.map(|b| row.at / b * b);
+            let start = bucket.map(|b| row.step / b * b);
             let tally = groups.entry((start, name.clone())).or_default();
             if group_by.as_deref() == Some("tool") {
                 // Per tool, count its own calls rather than the run's.
@@ -1102,8 +1203,10 @@ pub fn stats(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
         let (Some(from), Some(to)) = (filter.from, filter.to) else {
             bail!("bad request: expect_every needs 'from' and 'to'");
         };
+        let mut steps: Vec<u64> = rows.iter().map(|r| r.step).collect();
+        steps.sort_unstable();
         let mut last = from;
-        for at in rows.iter().map(|r| r.at).chain([to]) {
+        for at in steps.into_iter().chain([to]) {
             if at.saturating_sub(last) > every {
                 gaps.push(json!({"from": last, "to": at}));
             }
@@ -1113,7 +1216,7 @@ pub fn stats(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
 
     Ok(json!({
         "head": head,
-        "covered": view.covered(lo, hi, total),
+        "covered": view.covered(lo, total),
         "totals": totals.json("(all)"),
         "groups": groups
             .iter()
@@ -1193,6 +1296,7 @@ fn lone(engine: &Engine, view: &View, hash: Hash) -> Result<Row> {
         seq: 0,
         hash,
         at: 0,
+        step: 0,
         info: info(engine, view, hash)?,
         repeats_in_trace: false,
     })
@@ -1217,11 +1321,11 @@ pub fn show(engine: &Engine, head: &str, v: &Value) -> Result<Value> {
         trace: Some(trace.clone()),
         ..Filter::default()
     };
-    let (rows, lo, hi, total) = collect(engine, &view, &filter)?;
+    let (rows, lo, total) = collect(engine, &view, &filter)?;
     Ok(json!({
         "head": head,
         "trace": trace,
-        "covered": view.covered(lo, hi, total),
+        "covered": view.covered(lo, total),
         "runs": rows.iter().map(|r| detail(db, &view, r)).collect::<Result<Vec<_>>>()?,
     }))
 }
@@ -1501,6 +1605,162 @@ mod tests {
     }
 
     #[test]
+    fn a_run_put_holds_the_erase_lock_until_its_commit() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let v = json!({"model": "m", "prompt": "summarise the notes"});
+        let write = || {
+            let (_, commit) = put(&e, "main", "t", &v, 1).unwrap();
+            assert!(commit.is_some());
+        };
+        assert!(crate::erasure::held_until_commit(&e.db().root, write));
+    }
+
+    #[test]
+    fn a_lesson_holds_the_erase_lock_until_its_commit() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let run = write(&e, json!({"model": "m", "prompt": "what went wrong"}));
+        let v = json!({"text": "check the logs first", "runs": [run.to_string()]});
+        let write = || {
+            lesson(&e, "main", "t", None, &v).unwrap();
+        };
+        assert!(crate::erasure::held_until_commit(&e.db().root, write));
+    }
+
+    #[test]
+    fn a_query_over_more_runs_than_the_cache_cap_keeps_them_cached() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let fill = |head: &str| -> Vec<Hash> {
+            let step = |i| {
+                let v = json!({"kind": "prompt", "prompt": format!("{head} {i}")});
+                let run = build(e.db(), head, &v, 100).unwrap();
+                record(&e, head, "t", "run", &[run], false).unwrap().0[0]
+            };
+            (0..5 * INFO_CACHE_CAP).map(step).collect()
+        };
+        let cached = |runs: &[Hash]| {
+            let cache = e.run_cache().read().unwrap();
+            runs.iter().filter(|h| cache.runs.contains_key(h)).count()
+        };
+        let (main, other) = (fill("main"), fill("other"));
+        list(&e, "main", &json!({})).unwrap();
+        assert_eq!(cached(&main), main.len());
+
+        // Over the cap, the runs no query holds make room.
+        list(&e, "other", &json!({})).unwrap();
+        assert_eq!((cached(&other), cached(&main)), (other.len(), 0));
+    }
+
+    #[test]
+    fn lists_windows_and_buckets_go_by_when_a_step_happened() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        // Committed out of time order, as old sessions imported late are.
+        let step = |name: &str, at: u64| {
+            let v = json!({"kind": "prompt", "prompt": name, "trace_id": "t", "started_at": at});
+            write(&e, v).to_string()
+        };
+        let (c, a, b1, b2) = (
+            step("c", 7200),
+            step("a", 100),
+            step("b1", 3700),
+            step("b2", 3700),
+        );
+        // Dated after it was recorded: it counts at the time of its record.
+        let late = step("late", u64::MAX);
+        let page = |v: Value| -> (Vec<String>, Value) {
+            let out = list(&e, "main", &v).unwrap();
+            let runs = out["runs"].as_array().unwrap();
+            let last = runs.last().map_or(Value::Null, |r| r["seq"].clone());
+            let hashes = runs.iter().map(|r| r["run"].as_str().unwrap().to_string());
+            (hashes.collect(), last)
+        };
+        let only = |v: Value| page(v).0;
+        let by_time = [&a, &b1, &b2, &c, &late].map(String::clone);
+
+        // Equal times keep the order they were committed in.
+        assert_eq!(only(json!({"order": "asc"})), by_time);
+        let mut newest_first = by_time.to_vec();
+        newest_first.reverse();
+        assert_eq!(only(json!({})), newest_first);
+
+        assert_eq!(only(json!({"to": 100})), [a.as_str()]);
+        assert_eq!(
+            only(json!({"from": 3700, "to": 3700})),
+            [b2.as_str(), b1.as_str()]
+        );
+        assert_eq!(only(json!({"from": 3701, "to": 7200})), [c.as_str()]);
+        assert_eq!(only(json!({"from": 7201})), [late.as_str()]);
+        assert_eq!(only(json!({"from": u64::MAX})), [""; 0]);
+
+        // Pages follow the same order and return every run once.
+        for order in ["asc", "desc"] {
+            let (mut seen, mut after) = page(json!({"order": order, "limit": 2}));
+            while !after.is_null() {
+                let (more, last) = page(json!({"order": order, "limit": 2, "after": after}));
+                seen.extend(more);
+                after = last;
+            }
+            let want = match order {
+                "asc" => by_time.to_vec(),
+                _ => newest_first.clone(),
+            };
+            assert_eq!(seen, want);
+        }
+        let stray = list(&e, "main", &json!({"to": 100, "after": 0})).unwrap_err();
+        assert!(stray.to_string().starts_with("bad request"), "{stray}");
+
+        let hourly = stats(&e, "main", &json!({"bucket": 3600, "to": 7200})).unwrap();
+        let buckets: Vec<(u64, u64)> = hourly["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| (g["bucket"].as_u64().unwrap(), g["runs"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(buckets, [(0, 1), (3600, 2), (7200, 1)]);
+        let quiet = json!({"from": 0, "to": 10_000, "expect_every": 3000});
+        assert_eq!(
+            stats(&e, "main", &quiet).unwrap()["gaps"],
+            json!([{"from": 100, "to": 3700}, {"from": 3700, "to": 7200}])
+        );
+
+        let exported = export(&e, "main", &json!({})).unwrap();
+        let lines: Vec<Value> = String::from_utf8(exported)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let exported: Vec<&str> = lines.iter().map(|l| l["run"].as_str().unwrap()).collect();
+        assert_eq!(exported, by_time);
+
+        // A repeat outside the window is not counted against a run inside it.
+        let call = |at: u64| {
+            let calls = json!([{"tool": "lookup", "input": "x", "output": "y"}]);
+            write(
+                &e,
+                json!({"kind": "tool", "trace_id": "r", "started_at": at, "tool_calls": calls}),
+            );
+        };
+        call(50);
+        call(9000);
+        let flags = |v: Value| list(&e, "main", &v).unwrap()["runs"][0]["flags"].clone();
+        assert_eq!(flags(json!({"trace": "r", "to": 60})), json!([]));
+        assert_eq!(flags(json!({"trace": "r"})), json!(["repeated_call"]));
+
+        // A trace keeps the order its records were committed in.
+        let trace = show(&e, "main", &json!({"trace": "t"})).unwrap();
+        let shown: Vec<&str> = trace["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["run"].as_str().unwrap())
+            .collect();
+        assert_eq!(shown, [&c, &a, &b1, &b2, &late]);
+    }
+
+    #[test]
     fn runs_are_numbered_filtered_counted_and_compared() {
         let tmp = TempDir::new().unwrap();
         let e = engine(&tmp);
@@ -1635,7 +1895,7 @@ mod tests {
         assert!(label(&e, "main", None, &json!({"run": dataset, "label": "x"})).is_err());
 
         // Nothing the history reads is garbage.
-        crate::gc::gc(e.db(), true, std::time::Duration::ZERO).unwrap();
+        crate::gc::collect(e.db(), true, std::time::Duration::ZERO).unwrap();
         let after = show(&e, "main", &json!({"run": bad.to_string()})).unwrap();
         assert_eq!(after["tool_calls"][2]["output"]["text"], "ok");
         assert_eq!(after["labels"], json!(["wrong_answer"]));
@@ -1724,8 +1984,9 @@ mod tests {
             0
         );
 
-        // Committing acme's run onto one's own head does not list or show it.
-        e.commit("rival/a", "t", "steal", vec![acme_run]).unwrap();
+        // Acme's run cannot be committed onto one's own head, listed or shown.
+        e.commit("rival/a", "t", "steal", vec![acme_run])
+            .unwrap_err();
         assert_eq!(
             list(&e, "rival/a", &json!({})).unwrap()["covered"]["runs_at_commit"],
             1
@@ -1733,18 +1994,71 @@ mod tests {
         assert!(show(&e, "rival/a", &json!({"run": acme_run.to_string()})).is_err());
         assert!(show(&e, "acme/a", &json!({"run": acme_run.to_string()})).is_ok());
 
-        // Nor does committing acme's dataset show its name or its runs.
-        let made = dataset_create(&e, "acme/a", "t", &json!({"name": "acme set"})).unwrap();
-        let set: Hash = made["dataset"].as_str().unwrap().parse().unwrap();
-        e.commit("rival/a", "t", "steal", vec![set]).unwrap();
+        // Nor can acme's datasets, the empty one included.
+        let set = |v: Value| -> Hash {
+            let made = dataset_create(&e, "acme/a", "t", &v).unwrap();
+            made["dataset"].as_str().unwrap().parse().unwrap()
+        };
+        let full = set(json!({"name": "acme set"}));
+        let empty = set(json!({"name": "acme plans", "label": "none"}));
+        for stolen in [full, empty] {
+            e.commit("rival/a", "t", "steal", vec![stolen]).unwrap_err();
+            let named = json!({"dataset": stolen.to_string()});
+            let err = datasets(&e, "rival/a", &named).unwrap_err();
+            assert!(!err.to_string().contains(&acme_run.to_string()), "{err}");
+        }
         let listed = datasets(&e, "rival/a", &json!({})).unwrap();
         assert_eq!(listed["datasets"], json!([]));
-        let err = datasets(&e, "rival/a", &json!({"dataset": set.to_string()})).unwrap_err();
-        assert!(!err.to_string().contains(&acme_run.to_string()), "{err}");
-        assert_eq!(
-            datasets(&e, "acme/a", &json!({})).unwrap()["datasets"][0]["name"],
-            "acme set"
+        let kept = datasets(&e, "acme/a", &json!({})).unwrap();
+        assert_eq!(kept["datasets"][0]["name"], "acme set");
+        assert_eq!(kept["datasets"][1]["name"], "acme plans");
+    }
+
+    #[test]
+    fn an_erased_run_stays_with_the_head_that_wrote_it() {
+        let tmp = TempDir::new().unwrap();
+        let e = engine(&tmp);
+        let v =
+            json!({"model": "m", "prompt": "acme prompt", "subject": "alice", "agent_id": "bot"});
+        let run = build(e.db(), "acme/a", &v, 1).unwrap();
+        let acme_run = record(&e, "acme/a", "t", "m", &[run], false).unwrap().0[0];
+        let mine = build(
+            e.db(),
+            "rival/a",
+            &json!({"model": "m", "prompt": "mine"}),
+            1,
+        )
+        .unwrap();
+        record(&e, "rival/a", "t", "m", &[mine], false).unwrap();
+        let opts = crate::erasure::EraseOptions {
+            reason: "request",
+            requested_by: None,
+            signer: None,
+        };
+        crate::erasure::erase_subject(&e, "alice", opts).unwrap();
+
+        // With its content gone the run no longer shows whose it was.
+        let named = json!({"run": acme_run.to_string()});
+        e.commit("rival/a", "t", "steal", vec![acme_run])
+            .unwrap_err();
+        assert!(show(&e, "rival/a", &named).is_err());
+        assert!(
+            label(
+                &e,
+                "rival/a",
+                None,
+                &json!({"run": acme_run.to_string(), "label": "x"})
+            )
+            .is_err()
         );
+        let listed = list(&e, "rival/a", &json!({})).unwrap();
+        assert_eq!(listed["covered"]["runs_at_commit"], 1);
+
+        // Its own head keeps the record, and can commit it again.
+        assert_eq!(show(&e, "acme/a", &named).unwrap()["agent_id"], "bot");
+        e.commit("acme/a", "t", "again", vec![acme_run]).unwrap();
+        let listed = list(&e, "acme/a", &json!({})).unwrap();
+        assert_eq!(listed["covered"]["runs_at_commit"], 1);
     }
 
     #[test]
@@ -1775,7 +2089,7 @@ mod tests {
         assert!(db.refs.state_compare_and_set("main", staged, root).unwrap());
         write(&e, json!({"model": "m", "prompt": "third"}));
 
-        crate::gc::gc(db, true, std::time::Duration::ZERO).unwrap();
+        crate::gc::collect(db, true, std::time::Duration::ZERO).unwrap();
         let fresh = Engine::open(tmp.path().join("db")).unwrap();
         assert_eq!(list(&fresh, "main", &json!({})).unwrap()["matched"], 3);
 

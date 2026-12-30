@@ -9,13 +9,14 @@ neleus-db --db ./db auth add-key --id app --role admin   # token printed once
 neleus-db --db ./db serve --addr 127.0.0.1:7117
 ```
 
-- Binds loopback by default. Non-loopback needs `--allow-remote` and minted
-  keys. No in-process TLS; terminate TLS in a reverse proxy.
+- Binds loopback by default. Non-loopback needs `--allow-remote`, minted
+  keys, and TLS: `--tls-cert` and `--tls-key` make the listener HTTPS only
+  (TLS 1.3), or `--tls-proxy` states that a proxy in front terminates it.
 - Auth is required unless `--no-auth` (loopback only; requests must name a
   loopback `Host`, and a browser `Origin` must be local or the `--cors-origin`).
 - `--cors-origin <origin>` enables CORS; preflight skips auth.
-- Limits: headers 64 KiB (sent within 30 s), JSON body 8 MiB, pack upload
-  4 GiB, `top_k` at most 1000, 256 connections.
+- Limits: headers 64 KiB (sent within 30 s), JSON body 8 MiB, session file
+  (`/v1/runs/transcript`) 64 MiB, pack upload 4 GiB, `top_k` at most 1000, 256 connections.
 
 ## Console
 
@@ -54,7 +55,7 @@ Tenant keys (`auth add-key --tenant acme`):
 ### Documents, commits, runs (writer)
 
 - `POST /v1/documents`: `{ head, source, text?, chunks?, chunk_size?, overlap?, metadata? }` -> `{ manifest, commit }`
-- `POST /v1/commits`: `{ head, message, manifests? }` -> `{ commit }`. Each hash in `manifests` must be a stored manifest.
+- `POST /v1/commits`: `{ head, message, manifests? }` -> `{ commit }`. Each hash in `manifests` must be a stored manifest. A run whose prompt was stored under another tenant prefix, a run that names a blob an erasure took, or a dataset made on another head, is refused with 400.
 - `POST /v1/runs`: see below -> `{ manifest, commit }`
 
 `documents`: `chunk_size` default 512, minimum 64; `overlap` default
@@ -76,7 +77,8 @@ way. With 1536-dimension vectors the 8 MiB body limit fits about 400 chunks.
 chain; others are a 400), `provider?`, `sdk_version?`, `agent_id?`,
 `trace_id?`, `parent_span?` (run manifest hash), `delegated_from?`,
 `subject?`, `started_at?`, `ended_at?` (default now), `commit?` (bool,
-default true; `false` returns `commit: null`), `message?` (default
+default true; `false` returns `commit: null` and keeps the manifest for a
+`POST /v1/commits` within the garbage collection grace), `message?` (default
 `"<model> run"`). Also `tool_calls?[]` (`{ tool, input?, output?, error?,
 duration_ms? }`), `usage?` (`{ input_tokens, output_tokens, cached_tokens?,
 cost_micros? }`), `error?` (a short class), `duration_ms?`, `tools?` (tool
@@ -88,7 +90,9 @@ optional).
 
 Explained in [runs.md](runs.md). Every body takes `head`; `list`, `show`,
 `stats`, `export` and `datasets` also take `commit` to answer as of a past
-commit. Reads are not searches and leave no retrieval record.
+commit. Reads are not searches and leave no retrieval record. `from`, `to`,
+list order and `bucket` go by when a run happened (`started_at`), not when it
+was committed; `after` is the `seq` of the last run of the page before.
 
 - `POST /v1/runs/list` (reader): filters, `limit?`, `after?`, `order?` -> `{ head, covered, matched, more, runs[] }`
 - `POST /v1/runs/show` (reader): `{ run }` or `{ trace }` -> the run, or `{ trace, covered, runs[] }`, with content
@@ -97,15 +101,17 @@ commit. Reads are not searches and leave no retrieval record.
 - `POST /v1/runs/export` (reader): filters, `content?` -> JSON lines
 - `POST /v1/runs/fixture` (reader): `{ run }` -> `{ input, tool_mocks[], recorded_output[] }`
 - `POST /v1/runs/datasets` (reader): `{}` or `{ dataset }` -> datasets, or one dataset's runs
-- `POST /v1/runs/report` (reader): `{ trace, no_content?, withhold?[] }` -> an HTML file for `neleus-verify --report`
+- `POST /v1/runs/report` (reader): `{ trace, no_content?, withhold?[] }` -> an HTML file for `neleus-verify --report`; 400 when its content is over 256 MiB
 - `POST /v1/runs/label` (writer): `{ run, label }` -> `{ outcome, commit }`
 - `POST /v1/runs/dataset` (writer): `{ name }` plus filters -> `{ dataset, name, runs, commit }`
 - `POST /v1/runs/lesson` (writer): `{ text, runs[] }` -> `{ manifest, commit, subject }`
-- `POST /v1/traces` (writer): OTLP/HTTP traces as JSON, up to 1024 AI spans; head from the `x-neleus-head` header (default `main`) -> `{}` or `{ partialSuccess }`
+- `POST /v1/traces` (writer): OTLP/HTTP traces as JSON, up to 1024 AI spans; head from the `x-neleus-head` header (default `main`); a span with no `user.id` takes its subject from `x-neleus-subject` -> `{}` or `{ partialSuccess }`
+- `POST /v1/runs/hook` (writer): one Claude Code hook event as JSON; head from `x-neleus-head`, subject from `x-neleus-subject`, the run's time from `x-neleus-time` (Unix seconds, default now; anything else is a 400), so an event sent again with the same time is stored once -> `{ commit }` (`null` when the event adds nothing)
+- `POST /v1/runs/transcript` (writer): one Claude Code session file (JSON lines, up to 64 MiB), stored 1024 lines at a time, each one commit; head from `x-neleus-head`, subject from `x-neleus-subject` -> `{ added, hooked[], unreadable, commit }` (`commit` is the last one made). `hooked` names sessions left out because the hook recorded them; sending a file again adds nothing
 
 ### Blobs
 
-- `POST /v1/blobs` (writer): raw bytes -> `{ hash }`. A key with no tenant names the head the content is for in `x-neleus-head` (default `main`); a run shows only content stored for its own head's prefix
+- `POST /v1/blobs` (writer): raw bytes -> `{ hash }`. A key with no tenant names the head the content is for in `x-neleus-head` (default `main`); a run shows only content stored for its own head's prefix. It belongs to nobody until a commit names it: garbage collection keeps it for the grace, and an erasure takes it when it is the subject's content, after which a run that names it is a 400 (store it again for a new hash)
 - `GET /v1/blobs/<hash>` (reader, untenanted): raw bytes
 
 Tenant-key uploads are salted in the tenant namespace.
@@ -144,6 +150,8 @@ Tenant-key uploads are salted in the tenant namespace.
 Signed searches: a key with a client key must send
 `{ request: "<search JSON with a nonce of 32+ chars>", signature: "<hex ML-DSA-65 over request>" }`.
 The request bytes are kept with the record, and erased with its query.
+A signed request already served on that head is refused with 400, so a retry
+is signed again with a new nonce.
 `receipt` (`{ head, record, key_id, signature }`) is present when `serve` has
 `--sign-key`.
 
@@ -174,7 +182,7 @@ recompute.
 ### Replication (admin, untenanted)
 
 - `GET /v1/pack`: pack bytes for the whole DB
-- `POST /v1/pack`: pack bytes -> `{ objects_added, packs_copied, refs_updated, refs_skipped, checkpoints_updated }`
+- `POST /v1/pack`: pack bytes -> `{ objects_added, refs_updated, refs_skipped, checkpoints_updated }`
 
 Uploads merge fast-forward only.
 

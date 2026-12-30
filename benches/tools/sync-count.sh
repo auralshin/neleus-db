@@ -9,7 +9,7 @@ cc -O2 -dynamiclib -o "$lib" benches/tools/synccount.c
 cargo build -q --release --example sync_count
 bin=target/release/examples/sync_count
 count() { DYLD_INSERT_LIBRARIES="$lib" "$bin" "$1" "$2" 2>&1 >/dev/null | grep '^\[sync\]' | tail -1; }
-for op in state search commit-empty commit-objects commit-manifest sqlite-wal sqlite-rollback; do
+for op in state search record-new commit-empty commit-objects commit-manifest doc hook blob sqlite-wal sqlite-rollback; do
   base=$(count "$op" 0)
   full=$(count "$op" "$n")
   echo "$op $n $base | $full" | awk '{

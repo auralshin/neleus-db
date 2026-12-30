@@ -87,10 +87,10 @@ HTTP: `GET /v1/events` with `?since=<seq>`, `?wait=<secs>` (long-poll, max 30),
 ## Webhook
 
 Each logged violation is POSTed as JSON to `webhook` on a background thread,
-so it never delays the write. Only `http://` is supported; use a local
-forwarder for HTTPS targets. The URL is shown only to admins. Posts travel in
-clear text, an erasure's subject id included, so keep the target on loopback
-or a private network.
+so it never delays the write. `http://` and `https://` targets are supported.
+The URL is shown only to admins. Posts to an `http://` target travel in clear
+text, an erasure's subject id included, so keep such a target on loopback or
+a private network.
 
 The same webhook receives `{ kind, timestamp, data }` for:
 

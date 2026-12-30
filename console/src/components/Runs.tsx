@@ -77,7 +77,7 @@ export function Runs({ conn, onStatus }: { conn: Conn; onStatus: (m: string, err
             ) : (
               rows.map((r) => (
                 <tr key={r.run}>
-                  <td>{fmtTime(r.recorded_at)}</td>
+                  <td>{fmtTime(Math.min(r.started_at, r.recorded_at))}</td>
                   <td>{r.kind ?? r.model}</td>
                   <td>{r.agent_id ?? "—"}</td>
                   <td>{r.tool_calls.map((c) => c.tool).join(", ") || "—"}</td>
@@ -114,7 +114,7 @@ export function Runs({ conn, onStatus }: { conn: Conn; onStatus: (m: string, err
                 {trace.runs.map((r, i) => (
                   <tr key={r.run}>
                     <td>{i + 1}</td>
-                    <td>{fmtTime(r.recorded_at)}</td>
+                    <td>{fmtTime(Math.min(r.started_at, r.recorded_at))}</td>
                     <td>
                       {r.kind ?? r.model} {r.error && <Pill status="fail">{r.error}</Pill>}
                     </td>

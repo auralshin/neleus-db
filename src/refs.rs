@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 
@@ -43,6 +43,7 @@ impl RefsStore {
     pub fn head_set(&self, name: &str, hash: Hash) -> Result<()> {
         validate_ref_name(name)?;
         self.ensure_dirs()?;
+        crate::atomic::seal()?;
 
         let _lock = flock_exclusive(self.root.join(".refs.lock"), Duration::from_secs(10))?;
         let previous = read_hash(self.head_path(name))?;
@@ -77,6 +78,7 @@ impl RefsStore {
     pub fn state_set(&self, name: &str, hash: Hash) -> Result<()> {
         validate_ref_name(name)?;
         self.ensure_dirs()?;
+        crate::atomic::seal()?;
 
         let _lock = flock_exclusive(self.root.join(".refs.lock"), Duration::from_secs(10))?;
         // No WAL for staging refs: the write below is rename-atomic, and an
@@ -130,13 +132,84 @@ impl RefsStore {
     }
 
     /// The single commit point for a batch of records: the manifests are
-    /// already durable, so an interrupted write loses only unacknowledged ones.
+    /// synced ahead of it, so an interrupted write loses only unacknowledged ones.
     pub fn record_set(&self, name: &str, hash: Hash) -> Result<()> {
         validate_ref_name(name)?;
         self.ensure_dirs()?;
+        crate::atomic::seal()?;
         let _lock = flock_exclusive(self.root.join(".refs.lock"), Duration::from_secs(10))?;
         write_atomic(&self.record_path(name), format!("{hash}\n").as_bytes())?;
         Ok(())
+    }
+
+    /// List `manifest` as stored for `head` with its commit still to come, so
+    /// an erasure or a prune in between judges it like a committed one.
+    pub fn stage(&self, manifest: Hash, head: &str) -> Result<()> {
+        validate_ref_name(head)?;
+        crate::atomic::create_dir_durable(&self.staged_dir())?;
+        crate::atomic::seal()?;
+        let _lock = flock_exclusive(self.root.join(".refs.lock"), Duration::from_secs(10))?;
+        write_atomic(
+            &self.staged_dir().join(manifest.to_string()),
+            head.as_bytes(),
+        )
+    }
+
+    /// When `manifest` was listed as staged, if it is.
+    pub fn staged_at(&self, manifest: Hash) -> Result<Option<SystemTime>> {
+        match fs::metadata(self.staged_dir().join(manifest.to_string())) {
+            Ok(listing) => Ok(Some(listing.modified()?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Drop every staged listing `keep` turns down. No listing is written
+    /// meanwhile, so one judged old is not one just listed again.
+    pub fn sift_staged(
+        &self,
+        mut keep: impl FnMut(Hash, &str, SystemTime) -> Result<bool>,
+    ) -> Result<()> {
+        let _lock = flock_exclusive(self.root.join(".refs.lock"), Duration::from_secs(10))?;
+        for (manifest, head, at) in self.staged()? {
+            if !keep(manifest, &head, at)? {
+                self.unstage(manifest)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every staged manifest, with its head and when it was listed.
+    pub fn staged(&self) -> Result<Vec<(Hash, String, SystemTime)>> {
+        let entries = match fs::read_dir(self.staged_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut staged = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            // A write under way has a temp file here.
+            let Some(Ok(manifest)) = entry.file_name().to_str().map(str::parse::<Hash>) else {
+                continue;
+            };
+            match fs::read_to_string(entry.path()) {
+                Ok(head) => staged.push((manifest, head, entry.metadata()?.modified()?)),
+                // A commit took it off since the listing.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        staged.sort();
+        Ok(staged)
+    }
+
+    /// Take `manifest` off the staged list: a commit names it.
+    pub fn unstage(&self, manifest: Hash) -> Result<()> {
+        match fs::remove_file(self.staged_dir().join(manifest.to_string())) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     /// Every `(name, hash)` under `refs/records/`, sorted by name.
@@ -164,6 +237,10 @@ impl RefsStore {
 
     fn states_dir(&self) -> PathBuf {
         self.root.join("states")
+    }
+
+    fn staged_dir(&self) -> PathBuf {
+        self.root.join("staged")
     }
 
     fn checkpoints_dir(&self) -> PathBuf {
@@ -200,6 +277,13 @@ impl RefsStore {
     ) -> Result<bool> {
         validate_ref_name(name)?;
         self.ensure_dirs()?;
+        // What the batch stored is on disk before a ref can name it. With a
+        // pack still to write, checked first without the lock: a lost race
+        // writes none.
+        if crate::atomic::staging() && read_hash(path.clone())? != expected {
+            return Ok(false);
+        }
+        crate::atomic::seal()?;
 
         let _lock = flock_exclusive(self.root.join(".refs.lock"), Duration::from_secs(10))?;
         let current = read_hash(path.clone())?;
@@ -211,9 +295,9 @@ impl RefsStore {
             return Ok(true);
         }
 
-        // No WAL for head or staging refs: `write_atomic` is durable before it
-        // returns, so replay could only complete an update nobody was told
-        // succeeded, at two extra fsyncs per commit. Checkpoint refs keep it.
+        // No WAL for head or staging refs: the write is flushed before its
+        // caller is answered, so replay could only complete an update nobody
+        // was told succeeded, at two extra fsyncs per commit. Checkpoint refs keep it.
         if matches!(wal_op, WalOp::RefCheckpointSet) {
             let entry = Wal::make_ref_entry(wal_op, name, expected, new_hash);
             let wal_path = self.wal.begin_entry(&entry)?;
