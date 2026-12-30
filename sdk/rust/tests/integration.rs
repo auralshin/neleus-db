@@ -216,11 +216,11 @@ fn run_capture_records_a_manifest() {
 
     let out = c
         .run("anthropic", "claude-sonnet-4-6")
-        .head("acme/agent")
         .agent_id("reviewer-v1")
         .prompt("does this policy allow X?")
         .output(b"yes, under section 4")
         .unwrap()
+        .head("acme/agent")
         .commit()
         .unwrap();
     assert!(out["manifest"].is_string());

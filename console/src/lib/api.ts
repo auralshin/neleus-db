@@ -46,6 +46,7 @@ export interface RunText {
 interface RunBase {
   run: string;
   recorded_at: number;
+  started_at: number;
   model: string;
   kind: string | null;
   agent_id: string | null;

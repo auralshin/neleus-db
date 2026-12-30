@@ -4,8 +4,8 @@
 
 # Neleus DB
 
-**Agent memory with receipts.**<br>
-See what your AI agent read before it answered, and prove it to anyone.
+**Your AI agents forget. Neleus remembers.**<br>
+Long-term memory for AI agents. Local, free and open source.
 
 [![crates.io](https://img.shields.io/crates/v/neleus-db?style=flat-square&labelColor=091014&color=ffb547)](https://crates.io/crates/neleus-db)
 [![CI](https://img.shields.io/github/actions/workflow/status/auralshin/neleus-db/ci.yml?branch=main&style=flat-square&labelColor=091014&label=ci)](https://github.com/auralshin/neleus-db/actions/workflows/ci.yml)
@@ -15,10 +15,15 @@ See what your AI agent read before it answered, and prove it to anyone.
 
 </div>
 
-Neleus DB is a local database for AI agent memory, written in Rust. It stores
-documents, session memory, and run history, with keyword and vector search over
-documents. Every search is recorded in a tamper-evident log, and any result can be
-exported as a proof that verifies offline, without the database.
+Every new chat, your agent starts from zero. Neleus DB gives it a memory that
+lasts: your documents, past conversations, and the lessons it saved from earlier
+work. You can also look back at what it did, what it read and where it went wrong,
+instead of guessing.
+
+It all stays on your own machine, and it connects to Claude, Cursor, VS Code or any
+other MCP client. And when someone asks "how do you know?", you have the receipts:
+every search is recorded in a tamper-evident log, and any result can be exported as
+a proof that verifies offline.
 
 ## Quick start
 
@@ -35,12 +40,16 @@ ndb proof chunk --head main --chunk <chunk> --include-content --out hit.proof
 ndb proof verify-chunk hit.proof                                            # VALID
 ```
 
+`hit.proof` can be checked anywhere: `neleus-db proof verify-chunk hit.proof` needs
+no database, and neither does the standalone `neleus-verify --chunk-proof hit.proof`.
+
 `ndb serve --open` starts the HTTP API and web console at `http://127.0.0.1:7117/`.
 
 ## Connect an agent
 
 Any MCP client (Claude, Cursor, VS Code) can use the database directly; no
-server is needed. Config for Claude and Cursor:
+server is needed, and the database is created on first start. Config for Claude
+and Cursor:
 
 ```json
 { "mcpServers": { "neleus": { "command": "neleus-db", "args": ["--db", "/path/to/agent_db", "mcp"] } } }
@@ -56,7 +65,10 @@ server is needed. Config for Claude and Cursor:
 Each `search` returns a `commit` and a `record` hash. Keep both with the answer
 to show later what it was based on.
 
+MCP registry name: `mcp-name: io.github.auralshin/neleus-db`
+
 To record Claude Code sessions as runs, use `neleus-db --db ./agent_db hook install`.
+Put `--subject <id>` before `install` if those runs must be erasable later.
 
 ## Choose an interface
 
@@ -77,7 +89,7 @@ To record Claude Code sessions as runs, use `neleus-db --db ./agent_db hook inst
 - **Proofs:** state, chunk, and audit-bundle proofs, checked by the standalone `neleus-verify`.
 - **Signatures:** post-quantum ML-DSA-65 on commits, checkpoints, and audit bundles.
 - **Control:** write-time policies, access roles, tenant isolation, erasure, and encryption at rest.
-- **Speed:** hybrid search over 10,000 chunks in 457 µs, or 1.08 ms recorded, with disk sync off. [Benchmarks](BENCHMARKS.md)
+- **Speed:** hybrid search over 10,000 chunks in 506 µs, or 1.73 ms recorded, with disk sync off. [Benchmarks](BENCHMARKS.md)
 
 ## Learn more
 

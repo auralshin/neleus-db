@@ -1,11 +1,13 @@
 //! Runs one operation `n` times for benches/tools/sync-count.sh, which
 //! preloads a library that counts durability syscalls. Operations: `state`,
-//! `search` (neleus in `full` mode), `sqlite-wal`, `sqlite-rollback`
-//! (`synchronous=FULL`, `fullfsync=ON`).
+//! `search`, `record-new`, `commit-*`, `doc`, `hook`, `blob` (neleus in `full`
+//! mode), `sqlite-wal`, `sqlite-rollback` (`synchronous=FULL`, `fullfsync=ON`).
+//! `chunks` and `chunks-batched` time `n` chunks stored one put at a time.
 
 use neleus_db::Database;
 use neleus_db::engine::{Engine, SearchFilter, SearchQuery};
 use neleus_db::manifest::{ChunkManifest, ChunkingSpec, MANIFEST_SCHEMA_VERSION};
+use neleus_db::policy::{WriteContext, enforce_write};
 
 fn neleus(root: &std::path::Path) -> Engine {
     Database::init(root).unwrap();
@@ -17,6 +19,17 @@ fn neleus(root: &std::path::Path) -> Engine {
         .into();
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
     Engine::open(root).unwrap()
+}
+
+// The policy gate every write route and CLI write runs first.
+fn gate(db: &Database, op: &str, head: &str, principal: Option<&str>, has_provenance: bool) {
+    let ctx = WriteContext {
+        op,
+        head,
+        principal,
+        has_provenance,
+    };
+    enforce_write(db, &ctx).unwrap();
 }
 
 fn main() {
@@ -38,7 +51,7 @@ fn main() {
                     .unwrap();
             }
         }
-        "search" => {
+        "search" | "record-new" => {
             let engine = neleus(&root);
             engine
                 .put_document(
@@ -54,22 +67,115 @@ fn main() {
                     "bench",
                 )
                 .unwrap();
-            let search = || {
+            let search = |text: &str| {
                 engine
                     .search(
                         "main",
                         None,
-                        SearchQuery::Semantic("retrieval latency"),
+                        SearchQuery::Semantic(text),
                         10,
                         &SearchFilter::default(),
                         None,
                     )
                     .unwrap()
             };
-            search();
-            for _ in 0..n {
-                search();
+            search("retrieval latency");
+            for i in 0..n {
+                if op == "record-new" {
+                    search(&format!("retrieval latency {i}"));
+                } else {
+                    search("retrieval latency");
+                }
             }
+        }
+        "doc" => {
+            let engine = neleus(&root);
+            let put = |i: usize| {
+                gate(engine.db(), "documents", "main", None, false);
+                // 4500 bytes is 10 chunks at the route's default 512/64 cut.
+                let mut text: String = (0..400).map(|j| format!("doc {i} line {j}\n")).collect();
+                text.truncate(4500);
+                let chunking = ChunkingSpec {
+                    method: "fixed".into(),
+                    chunk_size: 512,
+                    overlap: 64,
+                };
+                engine
+                    .put_document("main", "kb", text.as_bytes(), chunking, None, "server")
+                    .unwrap();
+            };
+            put(n);
+            for i in 0..n {
+                put(i);
+            }
+        }
+        "hook" => {
+            drop(neleus(&root));
+            let record = |i: usize| {
+                // Each hook event is its own process, so the store is opened per event.
+                let engine = Engine::open(&root).unwrap();
+                let db = engine.db();
+                let event = serde_json::json!({
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "sync-count",
+                    "prompt": format!("prompt {i}"),
+                });
+                let now = neleus_db::clock::now_unix().unwrap();
+                neleus_db::ingest::hook(&engine, "main", None, "hook", &event, now, || {
+                    gate(db, "runs", "main", Some("cli"), true);
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap();
+            };
+            record(n);
+            for i in 0..n {
+                record(i);
+            }
+        }
+        "blob" => {
+            let engine = neleus(&root);
+            let db = engine.db();
+            let put = |i: usize| {
+                gate(db, "blobs", "", None, false);
+                let mut bytes = vec![0u8; 4096];
+                bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                db.blob_store.put(&bytes).unwrap();
+            };
+            put(n);
+            for i in 0..n {
+                put(i);
+            }
+        }
+        "chunks" | "chunks-batched" => {
+            let engine = neleus(&root);
+            let db = engine.db();
+            let ingest = || {
+                let manifests = (0..n)
+                    .map(|i| {
+                        let v: Vec<f32> = (0..1536).map(|d| (i * 31 + d) as f32).collect();
+                        db.manifest_store.put_manifest(&ChunkManifest {
+                            schema_version: MANIFEST_SCHEMA_VERSION,
+                            chunk_text: db.blob_store.put(format!("chunk {i}").as_bytes())?,
+                            start: 0,
+                            end: 1,
+                            embedding: Some(
+                                db.blob_store
+                                    .put(&neleus_db::canonical::to_cbor(&v).unwrap())?,
+                            ),
+                            metadata: None,
+                        })
+                    })
+                    .collect::<anyhow::Result<_>>()?;
+                db.create_commit_at_head("main", "bench", "chunks", manifests)
+            };
+            let start = std::time::Instant::now();
+            match op {
+                "chunks" => ingest(),
+                _ => db.batch(ingest),
+            }
+            .unwrap();
+            eprintln!("[{op}] {n} chunks in {:?}", start.elapsed());
         }
         "commit-empty" | "commit-manifest" | "commit-objects" => {
             let engine = neleus(&root);

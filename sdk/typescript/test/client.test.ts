@@ -14,7 +14,7 @@ import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
-import { Client, openAIEmbedder, withRun } from "../dist/index.js";
+import { Client, openAIEmbedder, parseConnString, withRun } from "../dist/index.js";
 
 const BIN = process.env.NELEUS_BIN ?? join(import.meta.dirname, "../../../target/release/neleus-db");
 process.env.NELEUS_VERIFY ??= join(BIN, "../neleus-verify");
@@ -219,4 +219,34 @@ maybe("session round-trip", async () => {
 maybe("bad token is rejected", async () => {
   const c = new Client(url, { token: "nlk_wrong" });
   await assert.rejects(() => c.health(), /invalid bearer token/);
+});
+
+test("the default port goes on the host, not after a path", () => {
+  assert.deepEqual(parseConnString("neleuss://tok@db.example/base"), {
+    url: "https://db.example:7117/base",
+    token: "tok",
+  });
+  assert.deepEqual(parseConnString("neleus://db.example:9000/base/"), {
+    url: "http://db.example:9000/base",
+    token: undefined,
+  });
+  assert.deepEqual(parseConnString("neleus://db.example"), {
+    url: "http://db.example:7117",
+    token: undefined,
+  });
+  // A bare IPv6 address has colons and still no port.
+  assert.deepEqual(parseConnString("neleus://[::1]"), {
+    url: "http://[::1]:7117",
+    token: undefined,
+  });
+  assert.deepEqual(parseConnString("neleuss://tok@[2001:db8::1]:9/base"), {
+    url: "https://[2001:db8::1]:9/base",
+    token: "tok",
+  });
+});
+
+test("a line break in the head is refused unsent", async () => {
+  // Nothing listens: a request that got as far as connecting fails otherwise.
+  const c = new Client("http://127.0.0.1:1");
+  await assert.rejects(() => c.blobPut(new Uint8Array([1]), "main\r\nx-neleus-head: other"), TypeError);
 });

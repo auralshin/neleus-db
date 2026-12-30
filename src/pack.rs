@@ -75,6 +75,12 @@ pub fn pack(db_root: &Path, out_file: &Path, compress: bool) -> Result<PackStats
         );
     }
 
+    // Shared with the rewrites that remove packs (gc, erasure, merging): none
+    // takes a file away between the listing and the copy.
+    let _maintenance = crate::lock::flock_shared(
+        db_root.join("meta").join("maintenance.lock"),
+        crate::lock::MAINTENANCE_WAIT,
+    )?;
     let entries = collect_entries(db_root)?;
     let count: u32 = entries
         .len()
@@ -385,7 +391,7 @@ fn is_excluded(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return true;
     };
-    if name.ends_with(".lock") {
+    if name.ends_with(".lock") || name.starts_with(crate::packstore::RETIRED) {
         return true;
     }
     crate::atomic::parse_temp_pid(name).is_some()

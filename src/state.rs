@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, anyhow};
@@ -216,7 +217,13 @@ impl StateStore {
         if let Some(cached) = self.empty_root.get() {
             return Ok(*cached);
         }
-        let root = self.store_manifest(&new_state_manifest(None))?;
+        // Stored once and never again: garbage collection always keeps it,
+        // so its pack's age does not matter and a put would only add a copy.
+        let manifest = new_state_manifest(None);
+        let root = hash_typed(STATE_TAG, &to_cbor(&manifest)?);
+        if !self.objects.exists(root) {
+            self.store_manifest(&manifest)?;
+        }
         let _ = self.empty_root.set(root);
         Ok(*self.empty_root.get().unwrap_or(&root))
     }
@@ -486,6 +493,18 @@ impl StateStore {
     /// entry's value blob, and the content blob any session record points at.
     /// GC asks the state store rather than re-deriving the DAG shape.
     pub fn reachable_from(&self, root: StateRoot) -> Result<Vec<Hash>> {
+        self.reachable_past(root, &mut HashSet::new())
+    }
+
+    /// [`Self::reachable_from`] without what lies under a node in `walked`,
+    /// which gains this root's nodes: over a history of states, each node is
+    /// read once and not once per state that holds it. After an error
+    /// `walked` may hold a node whose children were not read.
+    pub(crate) fn reachable_past(
+        &self,
+        root: StateRoot,
+        walked: &mut HashSet<Hash>,
+    ) -> Result<Vec<Hash>> {
         let manifest = self.load_manifest_or_empty(root)?;
         let mut out = Vec::new();
         if self.objects.exists(root) {
@@ -493,6 +512,9 @@ impl StateStore {
         }
         let mut stack: Vec<Hash> = manifest.root.into_iter().collect();
         while let Some(hash) = stack.pop() {
+            if !walked.insert(hash) {
+                continue;
+            }
             out.push(hash);
             let node = self.load_node(hash)?;
             match &node.items {
@@ -926,6 +948,8 @@ mod tests {
     use tempfile::TempDir;
 
     fn store(tmp: &TempDir) -> StateStore {
+        // As in a database, where the stores' small packs are merged.
+        std::fs::create_dir_all(tmp.path().join("meta")).unwrap();
         let objects = ObjectStore::new(tmp.path().join("objects"));
         objects.ensure_dir().unwrap();
         let blobs = BlobStore::new(tmp.path().join("blobs"));
@@ -941,6 +965,29 @@ mod tests {
             .map(|(k, v)| (k.clone(), s.encode_value(v).unwrap()))
             .collect();
         s.build_from_sorted(entries).unwrap()
+    }
+
+    #[test]
+    fn a_walk_past_another_state_reads_only_what_is_new() {
+        let tmp = TempDir::new().unwrap();
+        let s = store(&tmp);
+        let keys: Vec<Vec<u8>> = (0..3000).map(|i| format!("k{i:05}").into_bytes()).collect();
+        let pairs: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (k.as_slice(), &b"v"[..])).collect();
+        let r1 = s.set_many(s.empty_root().unwrap(), &pairs).unwrap();
+        let r2 = s.set(r1, b"k00007", b"w").unwrap();
+
+        let mut walked = HashSet::new();
+        let mut reached = s.reachable_past(r1, &mut walked).unwrap();
+        let new = s.reachable_past(r2, &mut walked).unwrap();
+        let whole = s.reachable_from(r2).unwrap();
+        assert!(
+            new.len() * 4 < whole.len(),
+            "{} of {}",
+            new.len(),
+            whole.len()
+        );
+        reached.extend(new);
+        assert!(whole.iter().all(|h| reached.contains(h)));
     }
 
     /// A batch into a populated tree writes only nodes its final tree uses,
@@ -1257,13 +1304,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let s = store(&tmp);
         let h1 = s.empty_root().unwrap();
-        let cas_path = CasStore::new(tmp.path().join("objects")).path_for(h1);
-        assert!(cas_path.exists());
-        std::fs::remove_file(&cas_path).unwrap();
+        let cas = CasStore::new(tmp.path().join("objects"));
+        assert!(cas.exists(h1));
+        cas.shred_many(&[h1], false).unwrap();
         let h2 = s.empty_root().unwrap();
         assert_eq!(h1, h2);
         assert!(
-            !cas_path.exists(),
+            !cas.exists(h1),
             "empty_root re-stored — memoization bypassed"
         );
     }

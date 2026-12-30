@@ -5,6 +5,10 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 
+/// How long an erasure, a replication merge or an export waits for other pack
+/// work, so a request that arrives behind a pack merge waits it out.
+pub(crate) const MAINTENANCE_WAIT: Duration = Duration::from_secs(600);
+
 /// Advisory lock via flock(2): ~3 cheap syscalls per acquisition
 /// (open, flock, close-on-drop), and the kernel releases it on process death
 /// *and* across a reboot.
@@ -46,19 +50,54 @@ pub fn flock_shared(path: impl AsRef<Path>, timeout: Duration) -> Result<FlockGu
     flock(path, libc::LOCK_SH, timeout)
 }
 
+/// A lock file kept open, for a lock taken too often to open it each time.
+/// The lock belongs to the open file: whoever shares one counts its holders.
 #[cfg(unix)]
-fn flock(path: impl AsRef<Path>, mode: libc::c_int, timeout: Duration) -> Result<FlockGuard> {
-    use std::os::unix::io::AsRawFd;
-    let path = path.as_ref();
+#[derive(Debug)]
+pub(crate) struct Kept(fs::File);
+
+#[cfg(unix)]
+impl Kept {
+    pub(crate) fn open(path: impl AsRef<Path>) -> Result<Self> {
+        open(path.as_ref()).map(Self)
+    }
+
+    /// Take the lock shared, unless another open file holds it alone.
+    pub(crate) fn try_shared(&self) -> bool {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: fd is valid; LOCK_NB makes this non-blocking.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 }
+    }
+
+    pub(crate) fn unlock(&self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: fd is valid for the lifetime of the file.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+
+    pub(crate) fn len(&self) -> Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+}
+
+#[cfg(unix)]
+fn open(path: &Path) -> Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)
-        .with_context(|| format!("opening lock file {}", path.display()))?;
+        .with_context(|| format!("opening lock file {}", path.display()))
+}
+
+#[cfg(unix)]
+fn flock(path: impl AsRef<Path>, mode: libc::c_int, timeout: Duration) -> Result<FlockGuard> {
+    use std::os::unix::io::AsRawFd;
+    let path = path.as_ref();
+    let file = open(path)?;
 
     let deadline = SystemTime::now() + timeout;
     loop {

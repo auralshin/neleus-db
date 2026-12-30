@@ -604,7 +604,7 @@ function unb64(s: string): Uint8Array {
 
 const DEFAULT_PORT = 7117;
 
-/** Parse `neleus://[token@]host[:port]` (or `neleuss://` for TLS) into `{ url, token }`. */
+/** Parse `neleus://[token@]host[:port][/path]` (or `neleuss://` for TLS) into `{ url, token }`. */
 export function parseConnString(conn: string): { url: string; token?: string } {
   let proto: string;
   let rest: string;
@@ -624,8 +624,11 @@ export function parseConnString(conn: string): { url: string; token?: string } {
     token = rest.slice(0, at) || undefined;
     rest = rest.slice(at + 1);
   }
-  if (!rest.includes(":")) rest = `${rest}:${DEFAULT_PORT}`;
-  return { url: `${proto}://${rest}`, token };
+  const slash = rest.indexOf("/");
+  const host = slash < 0 ? rest : rest.slice(0, slash);
+  // A bracketed IPv6 address holds colons of its own.
+  const port = host.includes(host.startsWith("[") ? "]:" : ":") ? "" : `:${DEFAULT_PORT}`;
+  return { url: `${proto}://${host}${port}${rest.slice(host.length)}`, token };
 }
 
 // connStr: a neleus:// string, an http(s):// base URL, or undefined -> $NELEUS_URL.

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "neleus-db HTTP API",
-    "version": "0.7.0",
+    "version": "0.7.1",
     "description": "Routes of `neleus-db serve`. `x-role` is the lowest role allowed (reader < writer < admin); `x-untenanted` routes refuse tenant-scoped keys. Kept in step with the server by a test."
   },
   "servers": [
@@ -646,6 +646,14 @@
               "type": "string",
               "default": "main"
             }
+          },
+          {
+            "name": "x-neleus-subject",
+            "in": "header",
+            "description": "Whose data the runs hold, so erasing that subject reaches them.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -688,6 +696,142 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/hook": {
+      "post": {
+        "summary": "Record one Claude Code hook event",
+        "description": "Body is the event Claude Code passes to a hook. An event that adds nothing answers with a null commit, and so does one sent again with the same `x-neleus-time`.",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "writer",
+        "parameters": [
+          {
+            "name": "x-neleus-head",
+            "in": "header",
+            "schema": {
+              "type": "string",
+              "default": "main"
+            }
+          },
+          {
+            "name": "x-neleus-subject",
+            "in": "header",
+            "description": "Whose data the runs hold, so erasing that subject reaches them.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-neleus-time",
+            "in": "header",
+            "description": "When the event was seen, in Unix seconds; the run's time. Default: now. Anything else is a 400.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/transcript": {
+      "post": {
+        "summary": "Record a Claude Code session file",
+        "description": "Body is one session file as JSON lines, up to 64 MiB, stored 1024 lines at a time, each one commit; `commit` is the last one made. A tool call and its result must arrive in the same request. Sessions the hook recorded are left out and named in `hooked`; lines sent again add nothing.",
+        "tags": [
+          "runs"
+        ],
+        "x-role": "writer",
+        "parameters": [
+          {
+            "name": "x-neleus-head",
+            "in": "header",
+            "schema": {
+              "type": "string",
+              "default": "main"
+            }
+          },
+          {
+            "name": "x-neleus-subject",
+            "in": "header",
+            "description": "Whose data the runs hold, so erasing that subject reaches them.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "added": {
+                      "type": "integer"
+                    },
+                    "hooked": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "unreadable": {
+                      "type": "integer"
+                    },
+                    "commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -2042,9 +2186,6 @@
                     "objects_added": {
                       "type": "integer"
                     },
-                    "packs_copied": {
-                      "type": "integer"
-                    },
                     "refs_updated": {
                       "type": "array",
                       "items": {
@@ -2709,7 +2850,7 @@
         "properties": {
           "request": {
             "type": "string",
-            "description": "The search JSON as a string, with a nonce of 32+ characters"
+            "description": "The search JSON as a string, with a nonce of 32+ characters. A request already served on its head is refused with 400"
           },
           "signature": {
             "type": "string",
@@ -2908,10 +3049,11 @@
           },
           "from": {
             "type": "integer",
-            "description": "Recorded at or after (Unix seconds)"
+            "description": "Happened at or after (Unix seconds)"
           },
           "to": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Happened at or before (Unix seconds)"
           },
           "trace": {
             "type": "string"

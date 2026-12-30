@@ -25,6 +25,7 @@ fn boot(tmp: &TempDir) -> (ServerHandle, String, String) {
             cors_origin: None,
             bootstrap: false,
             audit_signing_key: None,
+            ..ServerConfig::default()
         },
     )
     .unwrap();

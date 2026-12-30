@@ -1,19 +1,18 @@
 //! Git-style push/pull over the whole-DB pack format. Objects are immutable
 //! and self-identifying, so merge = copy what's missing; refs fast-forward
 //! only (no force-push — divergence is reported, never overwritten).
-//! Transport: std-only HTTP/1.1 to a `serve` peer; TLS terminates in front.
+//! Transport: blocking HTTP/1.1 to a `serve` peer, over TLS for `https://`.
 //! Encrypted DBs replicate ciphertext verbatim, so both sides need the same
 //! encryption config and boundary key (checked before any copy).
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::path::Path;
-use std::time::Duration;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::atomic::{build_temp_name, create_dir_durable, maybe_sync_dir, maybe_sync_file};
 use crate::commit::CommitHash;
 use crate::db::Database;
 use crate::hash::Hash;
@@ -22,11 +21,12 @@ use crate::hash::Hash;
 const MAX_ANCESTRY_WALK: usize = 100_000;
 /// Cap on HTTP response bodies (a full DB pack can be large).
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Connect, read and write timeout of `http_request`.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeReport {
     pub objects_added: usize,
-    pub packs_copied: usize,
     pub refs_updated: Vec<String>,
     pub refs_skipped: Vec<String>,
     pub checkpoints_updated: Vec<String>,
@@ -49,6 +49,8 @@ pub fn merge_tree(
         serde_json::from_slice(&fs::read(&remote_cfg_path).with_context(|| {
             format!("remote tree has no config at {}", remote_cfg_path.display())
         })?)?;
+    // Before its packs are read: one another build laid out is not damaged.
+    crate::db::check_format(remote_root).map_err(|e| anyhow!("refusing to merge: {e}"))?;
     let local_cfg = serde_json::to_value(&db.config)?;
     // Trees cut under different keys share no nodes and break canonical roots.
     if remote_cfg.get("secret") != local_cfg.get("secret") {
@@ -66,58 +68,53 @@ pub fn merge_tree(
 
     let mut report = MergeReport::default();
 
-    for store in ["blobs", "objects"] {
-        let local_root = db.root.join(store);
-        let remote_store = remote_root.join(store);
-
-        // Loose objects: copy verbatim bytes for hashes we don't hold. The
-        // address is taken from the filename and not re-derived: these bytes
-        // are below the crypto boundary, so re-hashing would need the master
-        // key and the object's type tag. A hostile peer can therefore land
-        // bytes under an address they do not hash to; reads are what reject
-        // them (typed object reads always re-derive, and `verify_on_read`
-        // covers blobs), so never treat a merge as attestation.
-        let local_cas = crate::cas::CasStore::new(&local_root);
-        for (hash, path) in crate::packstore::loose_objects(&remote_store)? {
-            if local_cas.exists(hash) {
-                continue;
-            }
-            let bytes = fs::read(&path)?;
-            local_cas.put_existing_hash(hash, &bytes)?;
-            report.objects_added += 1;
-        }
-
-        // Packs are content-named: missing filename = missing object set.
-        // Each file lands through a temp name and `.pack` before `.idx`, so a
-        // reader never loads an index whose pack is missing or short.
-        let remote_pack_dir = remote_store.join(crate::packstore::PACK_DIR);
-        if remote_pack_dir.is_dir() {
-            let local_pack_dir = local_root.join(crate::packstore::PACK_DIR);
-            create_dir_durable(&local_pack_dir)?;
-            let mut files: Vec<_> = fs::read_dir(&remote_pack_dir)?
-                .map(|e| e.map(|e| e.path()))
-                .collect::<std::io::Result<_>>()?;
-            files.retain(|p| p.is_file());
-            let ext = |p: &Path| p.extension().and_then(|e| e.to_str()).map(str::to_owned);
-            files.sort_by_key(|p| ext(p).as_deref() == Some("idx"));
-            for path in files {
-                let name = path.file_name().expect("read_dir entry has a name");
-                let target = local_pack_dir.join(name);
-                if target.exists() {
-                    continue;
-                }
-                let tmp = local_pack_dir.join(build_temp_name(&name.to_string_lossy())?);
-                fs::copy(&path, &tmp)?;
-                maybe_sync_file(&File::open(&tmp)?)?;
-                fs::rename(&tmp, &target)?;
-                if ext(&path).as_deref() == Some("pack") {
-                    report.packs_copied += 1;
+    // Held to the end: garbage collection must not prune an object this
+    // merge found stored before the ref that reaches it is adopted.
+    let _maintenance = crate::lock::flock_exclusive(
+        db.root.join("meta").join("maintenance.lock"),
+        crate::lock::MAINTENANCE_WAIT,
+    )?;
+    // Blobs an erasure in either log took are never copied: the peer is
+    // behind, has not finished, or got one back from a restore. The same
+    // content stored again since has another id.
+    let mut erased_here = crate::erasure::logged(db, &crate::events::read(&db.root)?);
+    erased_here.extend(crate::erasure::logged(
+        db,
+        &crate::events::read(remote_root)?,
+    ));
+    for (store, local) in [
+        ("blobs", db.blob_store.cas()),
+        ("objects", db.object_store.cas()),
+    ] {
+        // Objects this side lacks, copied verbatim from the peer's packs. The
+        // address is taken from the pack's index and not re-derived: these
+        // bytes are below the crypto boundary, so re-hashing would need the
+        // master key and the object's type tag. A hostile peer can therefore
+        // land bytes under an address they do not hash to; reads are what
+        // reject them (typed object reads always re-derive, and
+        // `verify_on_read` covers blobs), so never treat a merge as
+        // attestation. Pack names differ between sides, so objects are
+        // compared, not files.
+        local.reload()?;
+        let added = crate::atomic::batched(|| {
+            let mut added = 0usize;
+            for pack in crate::packstore::scan(&remote_root.join(store))? {
+                let mut src = None;
+                for &(hash, offset, len) in &pack.entries {
+                    if erased_here.contains(&hash) || local.indexed(hash)? {
+                        continue;
+                    }
+                    let f = match &src {
+                        Some(f) => f,
+                        None => src.insert(File::open(&pack.path)?),
+                    };
+                    local.put_existing_hash(hash, &crate::packstore::slice(f, offset, len)?)?;
+                    added += 1;
                 }
             }
-            maybe_sync_dir(&local_pack_dir)?;
-            db.blob_store.refresh_packs();
-            db.object_store.refresh_packs();
-        }
+            Ok(added)
+        })?;
+        report.objects_added += added;
     }
 
     // Objects merged first so ancestry walks resolve locally.
@@ -141,6 +138,9 @@ pub fn merge_tree(
     let events = crate::events::missing(&db.root, remote_root)
         .map_err(|e| anyhow!("refusing to merge: {e} ({RECREATE})"))?;
     let mut erased: Vec<Hash> = Vec::new();
+    let mut held = false;
+    // Every pack, read now: a blob taken for absent would not be shredded.
+    db.blob_store.reload()?;
     for e in events.iter().filter(|e| e.kind == "erasure") {
         let record: crate::erasure::ErasureRecord = serde_json::from_value(e.data.clone())?;
         if let Some(key) = &db.config.erasure_key {
@@ -148,38 +148,28 @@ pub fn merge_tree(
                 anyhow!("refusing to merge: the peer logged an erasure this database's erasure key did not sign: {e}")
             })?;
         }
-        erased.extend(
-            record
-                .blobs
-                .into_iter()
-                .filter(|b| db.blob_store.exists(*b)),
-        );
+        held |= record.blobs.iter().any(|b| db.blob_store.exists(*b));
+        erased.extend(record.blobs);
     }
-    // A merge that logged a peer's erasure and died before shredding left its
-    // blob list here; the events are no longer missing, so this is what
-    // carries the erasure out.
-    let pending = db.root.join("meta").join("erasure.pending");
-    if let Ok(bytes) = std::fs::read(&pending) {
-        let blobs: Vec<Hash> = serde_json::from_slice(&bytes)?;
-        erased.extend(blobs.into_iter().filter(|b| db.blob_store.exists(*b)));
-    }
+    // An erasure killed after its record: this merge holds the lock the
+    // retry at open would need, so it carries it out.
+    let owed = crate::erasure::owed(db)?;
+    held |= !owed.is_empty();
+    erased.extend(owed);
     // Events before the checkpoints that pin them, and before any gate can
     // log one of its own. A peer's erasure is carried out here too, or this
-    // side would keep what it erased.
+    // side would keep what it erased; ids it does not hold are still kept
+    // out, so a later copy is refused.
     if erased.is_empty() {
         crate::events::extend(&db.root, &events)?;
+        crate::erasure::unlist(&db.root)?;
     } else {
-        let _maintenance = crate::lock::flock_exclusive(
-            db.root.join("meta").join("maintenance.lock"),
-            std::time::Duration::from_secs(30),
+        crate::engine::Engine::new(db.clone()).erase_blobs(
+            db.blob_store.alone()?,
+            &erased,
+            held,
+            || crate::events::extend(&db.root, &events),
         )?;
-        crate::atomic::write_atomic(&pending, &serde_json::to_vec(&erased)?)?;
-        crate::engine::Engine::new(db.clone())
-            .erase_blobs(&erased, true, || crate::events::extend(&db.root, &events))?;
-    }
-    match std::fs::remove_file(&pending) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
     }
 
     for (name, remote_hash) in remote_refs.list_heads()? {
@@ -495,7 +485,23 @@ pub fn push(db: &Database, remote_url: &str, token: Option<&str>) -> Result<Stri
     Ok(String::from_utf8_lossy(&response).to_string())
 }
 
-/// Minimal HTTP/1.1 client; `base_url` must be `http://host:port`.
+/// A non-2xx answer. A request that never got one fails with another error.
+#[derive(Debug)]
+pub struct HttpStatus {
+    pub status: u16,
+    pub body: String,
+}
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "remote returned HTTP {}: {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+/// Minimal HTTP/1.1 client; `base_url` is `http://` or `https://`, then
+/// `host[:port][/prefix]`.
 pub fn http_request(
     base_url: &str,
     method: &str,
@@ -504,27 +510,208 @@ pub fn http_request(
     extra_headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let rest = base_url
-        .strip_prefix("http://")
-        .ok_or_else(|| {
-            anyhow!(
-                "only http:// URLs are supported in-process (got {base_url}); \
-                 use an SSH tunnel or TLS-terminating proxy for remote peers"
-            )
-        })?
-        .trim_end_matches('/');
-    let host_port = rest.split('/').next().unwrap_or(rest);
-    let addr = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
+    http_request_within(base_url, method, path, token, extra_headers, body, TIMEOUT)
+}
+
+/// `http_request` with `timeout` on the connect and on each read and write.
+pub fn http_request_within(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    request(
+        base_url,
+        method,
+        path,
+        token,
+        extra_headers,
+        body,
+        timeout,
+        None,
+        ca_file().as_deref(),
+    )
+}
+
+/// `http_request` that ends by `until`, the name lookup aside.
+pub fn http_request_until(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    until: Instant,
+) -> Result<Vec<u8>> {
+    let ca = ca_file();
+    request(
+        base_url,
+        method,
+        path,
+        token,
+        extra_headers,
+        body,
+        TIMEOUT,
+        Some(until),
+        ca.as_deref(),
+    )
+}
+
+fn left(until: Instant) -> std::io::Result<Duration> {
+    match until.checked_duration_since(Instant::now()) {
+        Some(left) if !left.is_zero() => Ok(left),
+        _ => Err(std::io::ErrorKind::TimedOut.into()),
+    }
+}
+
+/// A socket whose reads and writes all end by `until`, when one is set.
+struct Timed {
+    tcp: TcpStream,
+    until: Option<Instant>,
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(until) = self.until {
+            self.tcp.set_read_timeout(Some(left(until)?))?;
+        }
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(until) = self.until {
+            self.tcp.set_write_timeout(Some(left(until)?))?;
+        }
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// `host[:port]` with `port` added when it names none. A bracketed IPv6
+/// address holds colons of its own.
+pub(crate) fn with_port(host_port: &str, port: u16) -> String {
+    let named = match host_port.strip_prefix('[') {
+        Some(v6) => v6.contains("]:"),
+        None => host_port.contains(':'),
     };
+    match named {
+        true => host_port.to_string(),
+        false => format!("{host_port}:{port}"),
+    }
+}
 
-    let mut stream = TcpStream::connect(&addr).with_context(|| format!("connecting to {addr}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(600)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(600)))?;
+/// The host of `host[:port]`, an IPv6 address without its brackets.
+#[cfg(any(test, feature = "tls"))]
+fn host_of(host_port: &str) -> &str {
+    match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(v6),
+        None => host_port.rsplit_once(':').map_or(host_port, |(h, _)| h),
+    }
+}
 
-    let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {host_port}\r\nconnection: close\r\n");
+/// `NELEUS_CA_FILE`: a PEM file of roots trusted on top of the system's.
+pub(crate) fn ca_file() -> Option<PathBuf> {
+    std::env::var_os("NELEUS_CA_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// `http_request_within` with the extra roots passed in, ending by `until`
+/// when one is set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+    until: Option<Instant>,
+    ca: Option<&Path>,
+) -> Result<Vec<u8>> {
+    // Either would end the request line or a header early and start another.
+    let values = extra_headers.iter().map(|(_, v)| *v);
+    if values
+        .chain([path])
+        .chain(token)
+        .any(|v| v.contains(['\r', '\n']))
+    {
+        bail!("the request path, token or a header holds a line break");
+    }
+    let (tls, rest) = match (
+        base_url.strip_prefix("https://"),
+        base_url.strip_prefix("http://"),
+    ) {
+        (Some(rest), _) => (true, rest),
+        (_, Some(rest)) => (false, rest),
+        _ => bail!("only http:// and https:// URLs are supported (got {base_url})"),
+    };
+    #[cfg(not(feature = "tls"))]
+    {
+        let _ = ca;
+        if tls {
+            bail!(
+                "https:// URLs need the `tls` feature, which this build leaves out (got {base_url})"
+            );
+        }
+    }
+    let rest = rest.trim_end_matches('/');
+    let (host_port, prefix) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let addr = with_port(host_port, if tls { 443 } else { 80 });
+
+    let lookup = |name: &str| {
+        name.to_socket_addrs()
+            .map(|found| found.collect::<Vec<_>>())
+    };
+    let found = match until {
+        None => lookup(&addr),
+        // The system's lookup takes no time limit, so it is waited for from here.
+        Some(until) => {
+            let (done, wait) = std::sync::mpsc::channel();
+            let name = addr.clone();
+            std::thread::spawn(move || done.send(lookup(&name)));
+            wait.recv_timeout(left(until)?)
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+        }
+    };
+    let mut stream = None;
+    let mut failed = None;
+    for resolved in found.with_context(|| format!("resolving {addr}"))? {
+        let within = match until {
+            Some(until) => left(until).map(|left| left.min(timeout)),
+            None => Ok(timeout),
+        };
+        match within.and_then(|within| TcpStream::connect_timeout(&resolved, within)) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => failed = Some(e),
+        }
+    }
+    let stream = match (stream, failed) {
+        (Some(s), _) => s,
+        (None, Some(e)) => return Err(e).with_context(|| format!("connecting to {addr}")),
+        (None, None) => bail!("connecting to {addr}: no address"),
+    };
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let stream = Timed { tcp: stream, until };
+
+    let mut req =
+        format!("{method} {prefix}{path} HTTP/1.1\r\nhost: {host_port}\r\nconnection: close\r\n");
     if let Some(token) = token {
         req.push_str(&format!("authorization: Bearer {token}\r\n"));
     }
@@ -535,17 +722,99 @@ pub fn http_request(
         "content-length: {}\r\n\r\n",
         body.map_or(0, |b| b.len())
     ));
-    stream.write_all(req.as_bytes())?;
-    if let Some(body) = body {
-        stream.write_all(body)?;
+    #[cfg(feature = "tls")]
+    if tls {
+        let host = host_of(host_port);
+        return exchange(tls_connect(stream, host, &addr, ca)?, &req, body, &addr);
     }
-    stream.flush()?;
+    exchange(stream, &req, body, &addr)
+}
+
+/// Handshake as a client: TLS 1.3, the provider's key-exchange order, the
+/// system's roots plus those in `ca`.
+#[cfg(feature = "tls")]
+fn tls_connect(
+    mut tcp: Timed,
+    host: &str,
+    addr: &str,
+    ca: Option<&Path>,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, Timed>> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+
+    // Read once: loading the system's store costs more than a request.
+    static SYSTEM: std::sync::OnceLock<rustls::RootCertStore> = std::sync::OnceLock::new();
+    let mut roots = SYSTEM
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            roots
+        })
+        .clone();
+    if let Some(path) = ca {
+        let certs = CertificateDer::pem_file_iter(path)
+            .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| anyhow!("reading NELEUS_CA_FILE {}: {e}", path.display()))?;
+        if roots.add_parsable_certificates(certs).0 == 0 {
+            bail!(
+                "NELEUS_CA_FILE {} holds no usable certificate",
+                path.display()
+            );
+        }
+    }
+    // Left to the handshake, this reads as an unknown issuer.
+    if roots.is_empty() {
+        bail!(
+            "no trusted root certificates on this system: name a PEM file of roots in NELEUS_CA_FILE"
+        );
+    }
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        // Named: a dependant turning on rustls's `tls12` must not add TLS 1.2.
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from(host.to_string())
+        .map_err(|_| anyhow!("{host} is not a name a certificate can be checked against"))?;
+    let mut conn = rustls::ClientConnection::new(std::sync::Arc::new(config), name)?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tcp)
+            .with_context(|| format!("TLS handshake with {addr}"))?;
+    }
+    Ok(rustls::StreamOwned::new(conn, tcp))
+}
+
+/// Send one request and read the answer to the end of the stream.
+fn exchange<S: Read + Write>(
+    mut stream: S,
+    req: &str,
+    body: Option<&[u8]>,
+    addr: &str,
+) -> Result<Vec<u8>> {
+    // A server that refuses a request before its body is in stops reading:
+    // the write fails, and the answer is still there to read.
+    let mut send = || {
+        stream.write_all(req.as_bytes())?;
+        if let Some(body) = body {
+            stream.write_all(body)?;
+        }
+        stream.flush()
+    };
+    let sent = send();
 
     let mut raw = Vec::new();
-    stream.take(MAX_RESPONSE_BYTES).read_to_end(&mut raw)?;
+    // A TLS peer that closes without close_notify; the framing decides below.
+    let cut = match stream.take(MAX_RESPONSE_BYTES).read_to_end(&mut raw) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => true,
+        Err(e) => return Err(sent.err().unwrap_or(e).into()),
+    };
 
-    let header_end =
-        find_header_end(&raw).ok_or_else(|| anyhow!("malformed HTTP response from {addr}"))?;
+    let header_end = match (find_header_end(&raw), sent) {
+        (Some(end), _) => end,
+        (None, Err(e)) => return Err(e.into()),
+        (None, Ok(())) => bail!("malformed HTTP response from {addr}"),
+    };
     let head = String::from_utf8_lossy(&raw[..header_end]);
     let status: u16 = head
         .lines()
@@ -553,12 +822,33 @@ pub fn http_request(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|c| c.parse().ok())
         .ok_or_else(|| anyhow!("malformed HTTP status line"))?;
-    let body = raw[header_end + 4..].to_vec();
+    let header = |name: &str| {
+        head.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    };
+    let chunked =
+        header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let mut body = raw[header_end + 4..].to_vec();
+    if chunked {
+        let mut decoded = Vec::new();
+        crate::server::read_chunked(&mut &body[..], &mut decoded, usize::MAX)
+            .map_err(|_| anyhow!("malformed chunked response from {addr}"))?;
+        body = decoded;
+    } else {
+        // A close ends the answer only where no length says otherwise.
+        let short = match header("content-length").and_then(|v| v.parse::<usize>().ok()) {
+            Some(length) => body.len() < length,
+            None => cut,
+        };
+        if short {
+            bail!("{addr} closed the connection mid-response");
+        }
+    }
     if !(200..300).contains(&status) {
-        bail!(
-            "remote returned HTTP {status}: {}",
-            String::from_utf8_lossy(&body[..body.len().min(512)])
-        );
+        let body = String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned();
+        return Err(HttpStatus { status, body }.into());
     }
     Ok(body)
 }
@@ -581,6 +871,162 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_is_typed_and_a_silent_peer_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            let (mut refused, _) = listener.accept().unwrap();
+            let mut seen = [0u8; 1024];
+            let _ = refused.read(&mut seen);
+            let answer = "HTTP/1.1 404 Not Found\r\ncontent-length: 4\r\n\r\nnope";
+            refused.write_all(answer.as_bytes()).unwrap();
+            drop(refused);
+            // Accepted and never answered.
+            let (silent, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+            drop(silent);
+        });
+
+        let err = http_request(&url, "GET", "/x", None, &[], None).unwrap_err();
+        let status = err.downcast_ref::<HttpStatus>().expect("typed status");
+        assert_eq!((status.status, status.body.as_str()), (404, "nope"));
+
+        let short = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let err = http_request_within(&url, "GET", "/x", None, &[], None, short).unwrap_err();
+        assert!(err.downcast_ref::<HttpStatus>().is_none());
+        assert!(started.elapsed() < Duration::from_secs(1), "{err}");
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_given_an_end_stops_there_however_the_peer_drips() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            let (mut slow, _) = listener.accept().unwrap();
+            // Each byte arrives well inside the time left, and they never end.
+            for _ in 0..30 {
+                if slow.write_all(b"H").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let started = Instant::now();
+        let until = started + Duration::from_millis(400);
+        assert!(http_request_until(&url, "GET", "/x", None, &[], None, until).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_base_url_path_prefix_is_kept() {
+        let (url, peer) = crate::alert::capture_one();
+        http_request(&format!("{url}/"), "GET", "/v1/x", None, &[], None).unwrap();
+        let request = peer.join().unwrap();
+        assert!(
+            request.starts_with("GET /hook/v1/x HTTP/1.1\r\n"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn a_chunked_response_is_decoded() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            for answer in [
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 4\r\nabcd\r\n3;x=1\r\nefg\r\n0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4\r\nabcd\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = [0u8; 1024];
+                let _ = stream.read(&mut seen);
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let body = http_request(&url, "GET", "/x", None, &[], None).unwrap();
+        assert_eq!(body, b"abcdefg");
+        // No last chunk: the peer closed early.
+        assert!(http_request(&url, "GET", "/x", None, &[], None).is_err());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_plain_response_shorter_than_its_length_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            for answer in [
+                "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nfull",
+                "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nhalf",
+                "HTTP/1.1 200 OK\r\n\r\nto the close",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = [0u8; 1024];
+                let _ = stream.read(&mut seen);
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let get = || http_request(&url, "GET", "/x", None, &[], None);
+        assert_eq!(get().unwrap(), b"full");
+        assert!(get().is_err());
+        assert_eq!(get().unwrap(), b"to the close");
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_line_break_in_the_path_token_or_a_header_is_refused_unsent() {
+        // Nothing listens: a request that got as far as connecting fails otherwise.
+        let url = "http://127.0.0.1:1";
+        for (path, token, value) in [
+            ("/x\r\ny", None, "u"),
+            ("/x", Some("t\nu"), "u"),
+            ("/x", None, "u\r\nx-neleus-head: other"),
+        ] {
+            let named = [("x-neleus-subject", value)];
+            let err = http_request(url, "GET", path, token, &named, None).unwrap_err();
+            assert!(err.to_string().contains("line break"), "{err}");
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_tls_close_without_close_notify_is_judged_by_the_framing() {
+        let tmp = TempDir::new().unwrap();
+        let (ca, cert, key) = crate::server::mint_cert(tmp.path(), &["127.0.0.1"]);
+        let config = crate::server::tls_config(&cert, &key).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            for answer in [
+                "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nfull",
+                "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nhalf",
+            ] {
+                let (tcp, _) = listener.accept().unwrap();
+                let conn = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                let mut seen = [0u8; 1024];
+                let _ = stream.read(&mut seen);
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let get = || request(&url, "GET", "/x", None, &[], None, TIMEOUT, None, Some(&ca));
+        assert_eq!(get().unwrap(), b"full");
+        assert!(get().is_err());
+        peer.join().unwrap();
+    }
+
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn https_needs_the_tls_feature() {
+        let err = http_request("https://127.0.0.1:1", "GET", "/x", None, &[], None).unwrap_err();
+        assert!(err.to_string().contains("`tls` feature"), "{err}");
+    }
+
+    #[test]
     fn merge_refuses_a_different_secret() {
         let tmp = TempDir::new().unwrap();
         let a = test_db(&tmp, "a");
@@ -588,6 +1034,29 @@ mod tests {
         Database::init(&other).unwrap();
         let err = merge_tree(&a, &other, &|_| Ok(())).unwrap_err().to_string();
         assert!(err.contains("secrets differ"), "{err}");
+    }
+
+    #[test]
+    fn merge_refuses_a_peer_another_build_wrote() {
+        let tmp = TempDir::new().unwrap();
+        let a = test_db(&tmp, "a");
+        let b = test_db(&tmp, "b");
+        a.create_commit_at_head("main", "agent", "c1", vec![])
+            .unwrap();
+        // A pack as an older build laid it out.
+        for pack in crate::packstore::scan(&a.root.join("objects")).unwrap() {
+            fs::write(pack.path, b"NELPACK1 and what followed").unwrap();
+        }
+        let path = a.root.join("meta").join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["schema_version"] = 5.into();
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        let err = merge_tree(&b, &a.root, &|_| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("an older build"), "{err}");
     }
 
     #[test]
@@ -620,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_copies_packs_without_leaving_temp_files() {
+    fn merge_copies_the_objects_missing_whatever_pack_holds_them() {
         let tmp = TempDir::new().unwrap();
         let a = test_db(&tmp, "a");
         let b = test_db(&tmp, "b");
@@ -629,16 +1098,27 @@ mod tests {
         let c1 = a
             .create_commit_at_head("main", "agent", "c1", vec![])
             .unwrap();
-        crate::packstore::pack_loose(&a.root.join("objects")).unwrap();
 
         let report = merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
-        assert_eq!(report.packs_copied, 1);
+        assert!(report.objects_added > 0);
         let names: Vec<String> = fs::read_dir(b.root.join("objects").join("pack"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names.len(), 2, "{names:?}");
         assert!(names.iter().all(|n| !n.contains(".tmp-")), "{names:?}");
+
+        // Repacked, the same objects sit under other names on each side.
+        a.repack().unwrap();
+        b.repack().unwrap();
+        let again = merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        assert_eq!(again.objects_added, 0);
+
+        // One new object beside the ones already held: only it is copied.
+        let extra = a.object_store.put_typed_bytes(b"x:", b"extra").unwrap();
+        a.repack().unwrap();
+        let more = merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        assert_eq!(more.objects_added, 1);
+        assert!(b.object_store.exists(extra));
         let b = Database::open(&b.root).unwrap();
         assert_eq!(b.refs.head_get("main").unwrap(), Some(c1));
         let root = b.resolve_state_root("main").unwrap();
@@ -859,24 +1339,201 @@ mod tests {
         };
         crate::erasure::erase_subject(&primary, "alice", opts).unwrap();
 
-        fn find(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
-            fs::read_dir(dir).ok()?.flatten().find_map(|e| {
-                let p = e.path();
-                if p.is_dir() {
-                    find(&p, name)
-                } else {
-                    (p.file_name()?.to_str()? == name).then_some(p)
-                }
-            })
-        }
-        let file = find(&b.root.join("blobs"), &chunk.to_string()).unwrap();
+        let file = crate::packstore::scan(&b.root.join("blobs"))
+            .unwrap()
+            .into_iter()
+            .find(|p| p.entries.iter().any(|e| e.0 == chunk))
+            .unwrap()
+            .path;
         let mode = |m| fs::set_permissions(&file, fs::Permissions::from_mode(m)).unwrap();
         mode(0o444);
         assert!(merge_tree(&b, &a.root, &|_| Ok(())).is_err());
-        assert!(b.blob_store.exists(chunk));
+        assert!(b.blob_store.cas().exists(chunk) && !b.blob_store.exists(chunk));
+        // `b` logged the erasure and still holds the blob: a merge from it
+        // must not hand the blob back.
+        merge_tree(&a, &b.root, &|_| Ok(())).unwrap();
+        assert!(!Database::open(&a.root).unwrap().blob_store.exists(chunk));
         mode(0o644);
         merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
         assert!(!b.blob_store.exists(chunk));
+    }
+
+    // A document of alice's on `db`: its engine and the chunk's blob.
+    fn alices(db: &Database) -> (crate::engine::Engine, Hash) {
+        use crate::manifest::{ChunkMetadata, ChunkingSpec};
+        let engine = crate::engine::Engine::new(db.clone());
+        let meta = ChunkMetadata {
+            subject: Some("alice".into()),
+            ..Default::default()
+        };
+        let chunking = ChunkingSpec {
+            method: "fixed".into(),
+            chunk_size: 64,
+            overlap: 0,
+        };
+        let (doc, _) = engine
+            .put_document(
+                "main",
+                "kb",
+                b"alice likes hiking",
+                chunking,
+                Some(meta),
+                "t",
+            )
+            .unwrap();
+        let chunk = db.manifest_store.get_doc_manifest(doc).unwrap().chunks[0];
+        (engine, chunk)
+    }
+
+    fn erase_alice(engine: &crate::engine::Engine) {
+        let opts = crate::erasure::EraseOptions {
+            reason: "request",
+            requested_by: None,
+            signer: None,
+        };
+        crate::erasure::erase_subject(engine, "alice", opts).unwrap();
+    }
+
+    #[test]
+    fn a_peer_that_is_behind_does_not_bring_back_an_erased_blob() {
+        let tmp = TempDir::new().unwrap();
+        let (a, b) = (test_db(&tmp, "a"), test_db(&tmp, "b"));
+        let (primary, chunk) = alices(&a);
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        erase_alice(&primary);
+        assert!(b.blob_store.exists(chunk));
+
+        // `b` has not seen the erasure yet and still holds the blob.
+        merge_tree(&a, &b.root, &|_| Ok(())).unwrap();
+        assert!(!Database::open(&a.root).unwrap().blob_store.exists(chunk));
+    }
+
+    #[test]
+    fn a_refused_merge_leaves_no_erased_blob_behind() {
+        let tmp = TempDir::new().unwrap();
+        let (a, b) = (test_db(&tmp, "a"), test_db(&tmp, "b"));
+        let (primary, chunk) = alices(&a);
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        erase_alice(&primary);
+        // `b` logged an event of its own where `a` logged the erasure: logs
+        // of one length that differ.
+        crate::events::append(&b.root, "note", serde_json::json!({})).unwrap();
+
+        assert!(merge_tree(&a, &b.root, &|_| Ok(())).is_err());
+        assert!(!Database::open(&a.root).unwrap().blob_store.exists(chunk));
+    }
+
+    #[test]
+    fn text_stored_again_after_its_erasure_replicates_under_its_new_id() {
+        let tmp = TempDir::new().unwrap();
+        let (a, b) = (test_db(&tmp, "a"), test_db(&tmp, "b"));
+        let (primary, chunk) = alices(&a);
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        erase_alice(&primary);
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        assert!(!Database::open(&b.root).unwrap().blob_store.exists(chunk));
+
+        let again = alices(&a).1;
+        assert_ne!(again, chunk);
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        let b = Database::open(&b.root).unwrap();
+        assert!(b.blob_store.exists(again) && !b.blob_store.exists(chunk));
+        // And on `b` the text takes the same new id: it knows the erasure too.
+        assert_eq!(alices(&b).1, again);
+    }
+
+    #[test]
+    fn a_copy_a_restore_brought_back_is_not_replicated() {
+        let tmp = TempDir::new().unwrap();
+        let (a, b) = (test_db(&tmp, "a"), test_db(&tmp, "b"));
+        let (primary, chunk) = alices(&a);
+        let (packs, backup) = (a.root.join("blobs").join("pack"), tmp.path().join("bak"));
+        let copy = |from: &Path, to: &Path| {
+            fs::create_dir_all(to).unwrap();
+            for pack in fs::read_dir(from).unwrap() {
+                let pack = pack.unwrap();
+                fs::copy(pack.path(), to.join(pack.file_name())).unwrap();
+            }
+        };
+        copy(&packs, &backup);
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        erase_alice(&primary);
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+
+        // Both logs hold the erasure; `a` gets the old packs back.
+        copy(&backup, &packs);
+        assert!(
+            Database::open(&a.root)
+                .unwrap()
+                .blob_store
+                .cas()
+                .exists(chunk)
+        );
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        let b = Database::open(&b.root).unwrap();
+        assert!(!b.blob_store.cas().exists(chunk));
+    }
+
+    #[test]
+    fn a_peers_erasure_reaches_a_blob_packed_since_the_index_was_read() {
+        use crate::engine::Engine;
+        use crate::manifest::{ChunkMetadata, ChunkingSpec};
+        let tmp = TempDir::new().unwrap();
+        let (a, b) = (test_db(&tmp, "a"), test_db(&tmp, "b"));
+        let primary = Engine::new(a.clone());
+        let meta = ChunkMetadata {
+            subject: Some("alice".into()),
+            ..Default::default()
+        };
+        let chunking = ChunkingSpec {
+            method: "fixed".into(),
+            chunk_size: 64,
+            overlap: 0,
+        };
+        let (doc, _) = primary
+            .put_document(
+                "main",
+                "kb",
+                b"alice likes hiking",
+                chunking,
+                Some(meta),
+                "t",
+            )
+            .unwrap();
+        let chunk = a.manifest_store.get_doc_manifest(doc).unwrap().chunks[0];
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        // `b` reads its pack index; another process then moves the blob to
+        // another pack.
+        assert!(!b.blob_store.exists(crate::hash::hash_blob(b"absent")));
+        Database::open(&b.root)
+            .unwrap()
+            .blob_store
+            .put(b"other")
+            .unwrap();
+        let moved = crate::packstore::merge(&b.root.join("blobs"), true).unwrap();
+        assert!(moved.merged_packs > 1);
+
+        let opts = crate::erasure::EraseOptions {
+            reason: "request",
+            requested_by: None,
+            signer: None,
+        };
+        crate::erasure::erase_subject(&primary, "alice", opts).unwrap();
+        merge_tree(&b, &a.root, &|_| Ok(())).unwrap();
+        let reopened = Database::open(&b.root).unwrap();
+        assert!(!reopened.blob_store.exists(chunk));
+    }
+
+    #[test]
+    fn a_bare_ipv6_address_takes_the_default_port() {
+        assert_eq!(with_port("[::1]", 80), "[::1]:80");
+        assert_eq!(with_port("[::1]:9", 80), "[::1]:9");
+        assert_eq!(with_port("db.example", 443), "db.example:443");
+        assert_eq!(with_port("db.example:9", 443), "db.example:9");
+        assert_eq!(host_of("[2001:db8::1]:9"), "2001:db8::1");
+        assert_eq!(host_of("[::1]"), "::1");
+        assert_eq!(host_of("db.example:9"), "db.example");
+        assert_eq!(host_of("db.example"), "db.example");
     }
 
     #[test]

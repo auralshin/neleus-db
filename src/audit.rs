@@ -52,7 +52,6 @@ const SIG_MAGIC: &[u8; 4] = b"SIG1";
 const CHECKPOINT_TAG: &[u8] = b"checkpoint:";
 const RECORD_LEAF_TAG: &[u8] = b"record_leaf:";
 const RECEIPT_TAG: &[u8] = b"receipt:";
-const MAX_WALK: usize = 1_000_000;
 
 /// Decoded bundle: named entries, integrity footer, optional (key_id, sig).
 pub(crate) type DecodedBundle = (
@@ -421,9 +420,6 @@ pub(crate) fn chain(db: &Database, head: &str) -> Result<Vec<(Hash, QueryManifes
     let mut out = Vec::new();
     let mut cursor = db.refs.record_get(head)?;
     while let Some(m) = cursor {
-        if out.len() >= MAX_WALK {
-            bail!("record chain walk exceeded {MAX_WALK}");
-        }
         let qm = decode_query_manifest(&db.manifest_store.raw_manifest_bytes(m)?)
             .ok_or_else(|| anyhow!("record chain of '{head}' reaches non-QueryManifest {m}"))?;
         cursor = qm.prev;
@@ -634,9 +630,6 @@ fn export_inner(
         objects.insert(h.to_string(), bytes);
         commit_count += 1;
         cursor = c.parents.first().copied();
-        if commit_count > MAX_WALK {
-            bail!("ancestry walk exceeded {MAX_WALK}");
-        }
     }
     for record in &records {
         let m: Hash = record.manifest.parse()?;

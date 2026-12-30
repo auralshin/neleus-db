@@ -26,6 +26,7 @@ Runs that share a `trace_id` form a trace: one task or session.
 |---|---|
 | Your own code | `POST /v1/runs`, `neleus-db runs put --file run.json`, or an SDK's run builder |
 | Claude Code | `neleus-db --db <db> hook install` |
+| Claude Code sessions already on disk | `neleus-db --db <db> hook import <path>` |
 | An OpenTelemetry exporter | point it at `POST /v1/traces` |
 
 ### Claude Code
@@ -41,9 +42,112 @@ event becomes one run in the trace named by the session id. The hook runs in
 the background, prints nothing and always exits 0, so it cannot block or steer
 the agent. Token counts are not in hook events and are not recorded.
 
+To sign each recorded commit, name an ML-DSA-65 seed file (see `key
+generate`) before `install`:
+
+```bash
+neleus-db --db ./agent_db hook --sign-key ./agent.key install
+```
+
+A report of that session then passes `neleus-verify --report --public-key`.
+Running `install` again rewrites the hook already there, with or without a
+key. A report carries the head's newest commit, so an unsigned commit made
+later, such as `runs label` from the CLI, leaves the next report unsigned. The
+agent runs as the same user and can read the key file: the signature shows
+the record came from that key's holder and has not changed since, not that
+the agent could not have written it.
+
 Each run also keeps the event it came from, which names the working directory
-and the transcript path. `show`, exports and reports leave it out. Hook runs
-name no subject, so erasing a subject does not reach them.
+and the transcript path. `show`, exports and reports leave it out.
+
+Hook runs name no subject unless you give one, and erasing a subject reaches
+only runs that name it:
+
+```bash
+neleus-db --db ./agent_db hook --subject user-123 install
+```
+
+`hook --subject <id> import <path>` does the same for session files. Use the
+same subject each time: a session recorded again under another subject is
+stored a second time.
+
+### Claude Code sessions already on disk
+
+```bash
+neleus-db --db ./agent_db hook import ~/.claude/projects/<project folder>
+```
+
+`<path>` is one session `.jsonl` file or a folder; in a folder only the
+session files directly inside it are read, so subagent files are not. Each
+prompt, each finished tool call and each end of a turn becomes one run in the
+trace named by its session id, with the time the file gives. A tool call
+with no result yet, thinking and server-side tools are left out, and so are
+token counts and the rows the app writes itself, such as slash commands and
+interruptions. Add `--sign-key <file>` before `import` to sign the commits.
+
+Each file is one commit. Importing again adds only what is new, so a session
+that is still running can be imported more than once. A session the hook has
+recorded on the head is left out whole, and the command says how many were.
+A line that is not JSON, a step with no session id or time, and a step the
+store refuses are counted as unreadable; the rest of the file is still
+imported.
+Lists, `from`, `to` and time buckets place an imported run at the time the
+file gives, not the time of the import. Each run keeps the lines it came
+from, which name the working directory; `show`, exports and reports leave
+them out.
+
+The session file format is Claude Code's own and is not published. This was
+checked against files written by the desktop app, versions 2.1.215 to
+2.1.358, and not against files written by the terminal CLI.
+
+### Capturing to a server
+
+`hook` and `hook import` also write to a `serve` instance. Name it with
+`--url`, or save it once with `use` (see [cli.md](cli.md)):
+
+```bash
+neleus-db use neleus://<token>@host:7117
+neleus-db --url http://host:7117 hook install
+neleus-db hook import ~/.claude/projects/<project folder>
+```
+
+`install` writes the URL into each hook command and never a token: it stops
+if the URL it is given carries one. The hook reads the token from the config
+file `use` wrote, or from `NELEUS_DB_TOKEN`. `--sign-key` is refused with a
+URL, because the server signs its own commits. `--subject` is sent in the
+`x-neleus-subject` header.
+
+One hook run is given 5 seconds in all. When the server cannot
+be reached, times out or answers with a 5xx, the event waits in a queue file
+and the hook still exits 0. The next event first sends what is waiting, oldest
+first, and stops at the first one that cannot be sent. An event turned away for its token
+(401), for load (408, 429) or with a 404 waits too, with one line on stderr: a
+404 means the URL does not lead to this route, as with an older server. An
+event the
+server refuses with any other 4xx is dropped with one line on stderr, and so
+is an event over 8 MiB, which is never sent. There is one queue file per
+server URL, head and subject, in `queue/` beside the config file, readable by
+its owner only. A
+queue holds at most 64 MiB; past that, new events are dropped with one line on
+stderr.
+
+A waiting event keeps the time the hook saw it, sent in the `x-neleus-time`
+header, so an event that is sent twice is stored once. As with a folder, two
+events of one session that match in every field and are seen in the same
+second are one run. A line that a stopped hook left half-written in the queue
+is dropped with one line on stderr. A `--head` or `--subject` holding a line
+break is refused.
+
+`hook import` first sends the events waiting for the same head and subject,
+and stops if one is left: a session is not stored once from its file and again
+from the hook. It then uploads each session file and prints the same summary.
+A file over 64 MiB is sent in parts; a part also carries the earlier lines
+whose tool calls have no result yet, so a call and its result still meet. The
+server stores what it is sent 1024 lines at a time, each one commit, and a
+write that is waiting goes in between two of them, so other writes are not
+held up for the whole file. A single line over 64 MiB is
+counted as unreadable. A request that fails stops the import with an error;
+run it again to continue.
 
 ### OpenTelemetry
 
@@ -62,8 +166,11 @@ OTLP trace id becomes the `trace_id`. Each run keeps the span it came from.
 
 Protobuf and compressed bodies get a 415: set the protocol to `http/json` and
 compression to none. A request may carry up to 1024 AI spans. Message content
-appears only if the instrumentation is set to capture it. Spans name no
-subject, so erasing a subject does not reach them.
+appears only if the instrumentation is set to capture it.
+
+A span's subject is its `user.id` attribute, else its resource's `user.id`,
+else the request's `x-neleus-subject` header. A span with none of them names
+no subject, and erasing a subject does not reach it.
 
 ## Asking questions
 
@@ -88,9 +195,22 @@ neleus-db runs diff <run a> <run b>
 
 Filters match exactly: `status` (`ok` or `error`), `tool`, `error`, `flag`,
 `label`, `agent`, `model`, `provider`, `subject`, `kind`, `origin`, `trace`,
-`chunk`, `prompt`, `system_prompt`, `from`, `to` (Unix seconds of recording).
+`chunk`, `prompt`, `system_prompt`, `from`, `to` (Unix seconds).
 `text` takes words that must all appear in the run's prompt, outputs or tool
 data; it reads the content of every run in range, so narrow the range first.
+
+Time means when a run happened: its `started_at`. `from`, `to`, the order of
+`list` and `export`, `bucket` and `expect_every` all go by it, so a session
+imported today is found at its own date. `started_at` is what the sender
+said; `recorded_at` is the database's clock at the commit, and a run dated
+later than it was recorded counts at `recorded_at`. Runs with the same time
+keep the order they were committed in. To page, pass `after` the `seq` of the
+last run of the page before, with the same filters; name a `commit` to keep
+pages steady while new runs arrive.
+
+A query with `from` skips everything committed before it. A query with only
+`to` reads every run's record, because an old step can be committed at any
+later time.
 
 Flags are worked out when you ask, from what the run recorded:
 
@@ -189,12 +309,17 @@ under its prefix. Content that a run names by hash (`inputs`, `outputs`) is
 shown only if it was stored under the same prefix as the run's head; content
 sent inline always is. The SDKs store a run's inputs and outputs for its head.
 Calling `POST /v1/blobs` yourself with a key that has no tenant, name the head
-in `x-neleus-head`.
+in `x-neleus-head`. A commit refuses a run whose prompt was stored under
+another prefix, and a dataset made on another head. It also refuses a run
+that names a blob an erasure took: content you stored yourself and had not
+yet named in a commit goes with a subject whose content is the same bytes.
+Store it again and name the new hash.
 
 Erasing a subject shreds the prompts, outputs, tool inputs and outputs of its
 runs. The runs stay in the history with their content gone, and `text` filters
 no longer match them. Only runs written with a `subject` are reached; runs
-from the Claude Code hook and from OTLP have none.
+from the Claude Code hook, from imported session files and from OTLP have one
+only if it was given when they were captured (see Getting runs in).
 
 ## Limits
 

@@ -8,10 +8,9 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Result, anyhow};
 
-use super::{EngineHit, SearchFilter};
+use super::{EngineHit, SearchFilter, SignedSearch};
 use crate::commit::CommitHash;
 use crate::hash::Hash;
-use crate::manifest::SignedRequest;
 
 const MAX_BATCH: usize = 256;
 
@@ -24,7 +23,7 @@ pub(crate) struct Record {
     pub filter: SearchFilter,
     pub principal: Option<String>,
     pub hits: Vec<EngineHit>,
-    pub request: Option<SignedRequest>,
+    pub request: Option<SignedSearch>,
 }
 
 #[derive(Default)]
@@ -45,12 +44,12 @@ pub(crate) struct Recorder {
 
 impl Recorder {
     /// Queue `record` on `head` and block until it is committed.
-    /// `commit_batch` commits records in order, one manifest hash per record.
+    /// `commit_batch` commits records in order, one outcome per record.
     pub(crate) fn record(
         &self,
         head: &str,
         record: Record,
-        commit_batch: impl Fn(&[Record]) -> Result<Vec<Hash>>,
+        commit_batch: impl Fn(&[Record]) -> Result<Vec<Result<Hash, String>>>,
     ) -> Result<Hash> {
         let slot = Arc::clone(
             self.heads
@@ -79,9 +78,8 @@ impl Recorder {
             let outcome = catch_unwind(AssertUnwindSafe(|| commit_batch(&records)));
             q = lock.lock().expect("record queue poisoned");
             let panic = match outcome {
-                Ok(Ok(hashes)) => {
-                    q.done
-                        .extend(tickets.into_iter().zip(hashes.into_iter().map(Ok)));
+                Ok(Ok(outcomes)) => {
+                    q.done.extend(tickets.into_iter().zip(outcomes));
                     None
                 }
                 Ok(Err(e)) => {

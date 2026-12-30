@@ -63,6 +63,9 @@ jobs:
       - name: Rust SDK
         run: cargo test --manifest-path sdk/rust/Cargo.toml
 
+      - name: Python SDK
+        run: python3 sdk/python/test_neleus.py
+
       - name: Python native SDK
         run: cargo check --manifest-path sdk/python-native/Cargo.toml
 

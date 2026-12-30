@@ -1,8 +1,9 @@
 # Benchmarks
 
-Machine: Apple M3 Pro, 18 GB, macOS 27.0.1, APFS, rustc 1.97.1. Each figure
+Machine: Apple M3 Pro, 18 GB, macOS 27.3, APFS, rustc 1.100.1. Each figure
 is the median of three runs of `benches/tools/run-all.sh`, which also writes
-the raw Criterion estimates and a min/max summary.
+the raw Criterion estimates and a min/max summary. The machine was in use
+during these runs (load average 3.8–18, median 5.5).
 
 Configurations:
 
@@ -17,55 +18,70 @@ Corpus: 10,000 text chunks (BM25), 5,000 of them with 128-dim embeddings,
 
 | Operation | Fast | Compliance |
 |---|---|---|
-| Point get (warm) | 0.48 µs | |
-| BM25 top-10 | 159 µs | |
-| Vector top-10 (HNSW, 5k × 128d) | 278 µs | |
-| Hybrid top-10 (RRF) | 457 µs | |
-| Point set, single writer | 1.47 ms | 37.0 ms |
-| Point set, 8 coalesced writers (per op) | 0.75 ms | 12.2 ms |
-| Point set, barrier | | 3.5 ms |
-| BM25 top-10, recorded | 0.79 ms | 15.0 ms |
-| Hybrid top-10, recorded | 1.08 ms | not measured |
-| BM25 top-10, recorded, 8 concurrent (per search) | 0.36 ms | 9.2 ms |
-| BM25 top-10, recorded, barrier | | 3.2 ms (2.2–4.2) |
-| Agent turn (recorded hybrid search + run commit + memory write) | 6.1 ms | 138 ms (113–167) |
+| Point get (warm) | 0.50 µs | |
+| BM25 top-10 | 178 µs | |
+| Vector top-10 (HNSW, 5k × 128d) | 291 µs | |
+| Hybrid top-10 (RRF) | 506 µs | |
+| Point set, single writer | 1.51 ms | 8.2 ms (7.5–8.5) |
+| Point set, 8 coalesced writers (per op) | 0.39 ms | 1.35 ms (1.15–1.35) |
+| Point set, barrier | | 3.4 ms (3.0–3.5) |
+| BM25 top-10, recorded | 1.39 ms | 8.7 ms (7.3–8.7) |
+| Hybrid top-10, recorded | 1.73 ms | not measured |
+| BM25 top-10, recorded, 8 concurrent (per search) | 0.29 ms | 2.1 ms (2.1–2.3) |
+| BM25 top-10, recorded, barrier | | 4.2 ms (3.7–6.0) |
+| Agent turn (recorded hybrid search + run commit + memory write) | 7.8 ms (6.4–8.0) | 50 ms (49–51) |
 
 Reads do not depend on durability, so compliance runs cover writes and
 recorded searches only. Hybrid search runs both modalities on separate
 threads over immutable segments.
 
+A fast write issues no flush, so its time is file-system calls. On this
+machine an `open` of an existing file takes about 60 µs, a create 90 µs, a
+`rename` 160–210 µs and an `unlink` 85 µs, against 3 µs for a `stat`. A state
+write creates and renames one pack and one ref, opens the ref and its lock,
+and later costs one open and one unlink when its pack is merged. The fast
+write rows scale with those costs.
+
 **SQLite reference.** For orientation only, the same corpus in the macOS
 system SQLite (3.54.0, rusqlite, WAL, FTS5) on the same machine: point get
-2.88 µs, FTS5 top-10 782 µs, insert 23.6 µs with `synchronous=NORMAL` and
-174 µs with `synchronous=FULL` + `fullfsync`. SQLite's `fullfsync` issues
+3.34 µs, FTS5 top-10 762 µs, insert 26.4 µs with `synchronous=NORMAL` and
+191 µs with `synchronous=FULL` + `fullfsync`. SQLite's `fullfsync` issues
 `F_BARRIERFSYNC`, so that last figure is barrier-class. Stock SQLite has no
 ANN index, so it has no vector or hybrid figure.
 
 ## Durability syscalls per operation
 
-From `benches/tools/sync-count.sh`.
+From `sh benches/tools/sync-count.sh 200`: the mean of 200 operations on a
+new store, `full` durability, no encryption.
 
 | Operation | `F_FULLFSYNC` | `F_BARRIERFSYNC` | `fsync` |
 |---|---|---|---|
-| neleus state write | 8.0 | 0 | 0 |
-| neleus recorded search | 4.0 | 0 | 0 |
-| neleus commit, no manifests | 4.0 | 0 | 0 |
-| neleus commit introducing one manifest | 15.9 | 0 | 0 |
+| neleus state write | 1.0 | 2.0 | 2.0 |
+| neleus recorded search, query seen before | 1.0 | 2.0 | 3.0 |
+| neleus recorded search, new query | 1.1 | 3.1 | 3.1 |
+| neleus commit, no manifests | 1.0 | 2.0 | 2.0 |
+| neleus ten-chunk document | 2.1 | 6.2 | 6.2 |
+| neleus hook event | 2.1 | 5.1 | 5.1 |
+| neleus blob put | 1.0 | 1.0 | 1.0 |
 | SQLite insert, WAL | 0 | 1.0 | 0 |
 | SQLite insert, rollback journal | 0 | 3.0 | 1.0 |
 
-Each new tree node is its own file with its own flush, which is why writes
-cost what they do. The coalescer shares one commit among concurrent writers
-and writes each changed node once: 2.0× (fast), 2.8× (barrier), 3.0×
-(compliance) over a single writer.
+A write is one batch: its objects go into one pack per store (a barrier for
+the file, a plain `fsync` for the pack directory), each ref is a barrier and
+a plain `fsync`, and a device flush ends it. A commit flushes as its head
+moves and again after the index built for it, hence two for a document or a
+hook event. The fractions are merges: past 32 packs a write merges the
+smallest ones, which is one more barrier, `fsync` and flush. The coalescer
+shares one commit among concurrent writers and writes each changed node once.
 
 ## Manifest index cost
 
 Each commit that introduces manifests indexes them in its state, which keeps
 chunk proofs constant-size. A commit introducing one chunk manifest, against
-one writing the same objects without indexing: compliance 28.1 → 55.8 ms,
-fast 1.12 → 2.28 ms. An empty commit costs 13.5 ms / 0.62 ms. The cost is per
-commit, not per manifest.
+one writing the same objects without indexing: `full` durability 19.3 →
+21.5 ms, fast 2.32 → 2.94 ms. An empty commit costs 7.8 ms / 1.49 ms. The cost
+is per commit, not per manifest. From `examples/sync_count` (`commit-objects`,
+`commit-manifest`, `commit-empty`), 200 commits each, no encryption.
 
 ## Scale
 
@@ -73,20 +89,32 @@ commit, not per manifest.
 
 | Component | Result |
 |---|---|
-| BLAKE3 hash-only, 101k chunks, 1 thread | 17.3 ms |
-| Bulk document ingest, 100k chunks (pack-first) | 0.35 s (~3.5 µs/chunk) |
-| Per-chunk-manifest ingest, 10k chunks with 1536d embeddings | 8.4 s (~0.84 ms/chunk) |
-| BM25 index build, 100k chunks | 1.76 s |
-| HNSW build, 10k × 1536d (SQ8, batched parallel) | 3.29 s |
-| BM25 top-10 over 100k chunks (synthetic, dense-corpus worst case) | 1.50 ms |
-| Vector top-10, 10k × 1536d (SQ8 traversal, f32 rerank) | 421 µs |
+| BLAKE3 hash-only, 101k chunks, 1 thread | 17.4 ms |
+| Bulk document ingest, 100k chunks (pack-first) | 0.37 s (~3.7 µs/chunk) |
+| Per-chunk-manifest ingest, 10k chunks with 1536d embeddings | 21.3 s (~2.1 ms/chunk) |
+| BM25 index build, 100k chunks | 0.70 s |
+| HNSW build, 10k × 1536d (SQ8, batched parallel) | 2.46 s |
+| BM25 top-10 over 100k chunks (synthetic, dense-corpus worst case) | 1.48 ms |
+| Vector top-10, 10k × 1536d (SQ8 traversal, f32 rerank) | 422 µs |
 
 At 256 dims and above, HNSW build and traversal use SQ8 codes and rerank an
 oversampled candidate set in f32.
 
+The per-chunk row stores each chunk with three separate writes (text,
+embedding, manifest). Each is its own pack, which a later merge reads and
+removes, so a write outside a batch costs about 0.7 ms here. The bulk row
+stores a whole document as one batch: one pack per store.
+
+The same loop inside `Database::batch` takes 0.70 s for the 10k chunks
+(0.70–0.75 s over three runs, against 18.9–20.2 s outside it in the same
+sitting). With `full` durability and no encryption, 500 chunks take 43 ms
+against 8.8 s (one run each). Source: `sync_count chunks-batched 10000` and
+`chunks 10000`, with `SYNC_COUNT_DURABILITY=os` for the fast figures.
+
 ## Public datasets
 
 `cargo bench --bench datasets`, data from `benches/tools/fetch-datasets.sh`.
+These rows are from an earlier run; this pass did not repeat them.
 
 | BEIR dataset | nDCG@10 | p50 latency |
 |---|---|---|
@@ -110,15 +138,15 @@ Raise ef where recall matters.
 
 | Artifact | Size | Generate | Verify (offline) |
 |---|---|---|---|
-| State inclusion proof (100 keys) | 1.8–2.8 KB | 4.0 µs | 9.0 µs |
-| State non-inclusion proof (100 keys) | 0.6–2.7 KB | 0.8 µs | 4.6 µs |
-| Chunk proof (content included) | 8.7 KB | 411 µs | 21 µs |
-| Audit bundle (64 retrievals, unsigned) | 164 KB | 3.50 ms (export) | 1.10 ms |
-| Audit bundle (64 retrievals, signed bundle + checkpoint) | 167 KB | | 1.2–1.5 ms |
+| State inclusion proof (100 keys) | 1.6–3.1 KB | 3.3 µs (2.2–4.7) | 7.7 µs (6.1–10.2) |
+| State non-inclusion proof (100 keys) | 0.5–1.4 KB | 0.7 µs (0.4–2.0) | 2.9 µs (2.7–5.5) |
+| Chunk proof (content included) | 9.0 KB | 656 µs | 21 µs |
+| Audit bundle (64 retrievals, unsigned) | 185 KB | 1.79 ms (export) | 1.40 ms |
+| Audit bundle (64 retrievals, signed bundle + checkpoint) | 195 KB | | 1.6 ms |
 
 - A state proof is one root-to-leaf path. Tree shape depends on the database
   secret: over 60 fresh databases holding the same 1,000 keys, one key's proof
-  ranged from 1.2 to 13.8 KB (median ~4 KB, depth 2–4).
+  ranged from 1.2 to 6.9 KB (median ~4 KB, depth 2–4).
 - A chunk proof is one commit plus one state path to the manifest's
   `__manifests__/` index key: 1.6 KB after 0, 100 or 1,000 searches and after
   100 or 1,000 later writes.
@@ -130,31 +158,32 @@ Raise ef where recall matters.
 
 | Chain length J | 1 | 10 | 100 | 1,000 | 10,000 |
 |---|---|---|---|---|---|
-| Walk the checkpoint chain | 43 µs | 426 µs | 4.4 ms | 50 ms | 558 ms |
+| Walk the checkpoint chain | 44 µs | 143 µs | 1.29 ms | 13.7 ms | 150 ms |
 
 Verifiers do not walk the chain. Against a 10,000-checkpoint log, an inclusion
 proof is 956 B (2.6 µs) and a consistency proof 5,000 → 10,000 is 826 B
-(2.9 µs). Appending a checkpoint costs ~0.8 ms.
+(2.9 µs). Appending a checkpoint costs ~1.4 ms.
 
 | Retrievals R | 1 | 8 | 64 | 512 |
 |---|---|---|---|---|
-| Bundle bytes | 3,493 | 21,882 | 169,090 | 1,347,552 |
-| Per retrieval | 3,493 B | 2,735 B | 2,642 B | 2,632 B |
-| In-process verify | 40 µs | 161 µs | 1.13 ms | 8.83 ms |
-| Cold `neleus-verify` process | 24.9 ms* | 2.48 ms | 3.52 ms | 11.7 ms |
+| Bundle bytes | 3,554 | 23,239 | 186,359 | 1,536,469 |
+| Per retrieval | 3,554 B | 2,905 B | 2,912 B | 3,001 B |
+| In-process verify | 55 µs | 253 µs | 1.42 ms | 11.1 ms |
+| Cold `neleus-verify` process | 22.2 ms* | 4.36 ms | 6.69 ms | 18.0 ms |
 
-\*Includes the binary's first load. Extrapolated: 1M retrievals ≈ 2.5 GiB and
-≈ 17 s to verify. A 1,000-key state proof verifies store-free in 26–31 µs,
-against 78–109 ms through a freshly opened database.
+\*Includes the binary's first load. Extrapolated: 1M retrievals ≈ 2.8 GiB and
+≈ 22 s to verify. A 1,000-key state proof verifies store-free in 15–18 µs,
+against 1.4–2.0 ms through a freshly opened database.
 
 ## Tenant timing
 
 BM25 statistics are scoped to the caller, and tenant queries read only their
 tenant's postings. A tenant's filtered BM25 query (1,000 own documents) takes
-41.4–42.8 µs whether another tenant holds 0, 10,000 or 100,000 documents
-(30 batches × 200 queries, three runs). A permutation test still separates 0
-from 100,000 (p ≤ 0.0001, ~1% faster with the larger corpus) but not
-consistently 10,000 from 100,000 (p = 0.03, 0.22, 0.10).
+42.2–43.1 µs whether another tenant holds 0, 10,000 or 100,000 documents
+(30 batches × 200 queries, three runs). Within a run the three medians are
+within 1.4% of each other, and a permutation test separates neither pair in
+every run: 0 from 100,000 gives p = 0.0001, 0.13, 0.11, and 10,000 from
+100,000 gives p = 0.02, 0.0001, 0.13.
 
 ## Adversarial evaluation
 

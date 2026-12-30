@@ -21,8 +21,15 @@ use neleus_db::state::{StateManifest, StateNode};
 #[command(name = "neleus-db")]
 #[command(about = "Local-first Merkle Agent DB")]
 struct Cli {
-    #[arg(long, global = true, default_value = "./neleus_db")]
-    db: PathBuf,
+    /// Database folder. Without it or `--url`: `NELEUS_URL`, `NELEUS_DB`, the
+    /// default saved by `use`, then `./neleus_db`.
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+
+    /// Server URL of a `serve` instance, for `runs`, `hook` and `mcp`:
+    /// `http(s)://host[:port]` or `neleus(s)://[token@]host[:port]`.
+    #[arg(long, global = true)]
+    url: Option<String>,
 
     #[arg(long, global = true, default_value_t = false)]
     json: bool,
@@ -74,12 +81,23 @@ enum Commands {
     },
     /// Serve the database over HTTP (the same engine as embedded use).
     Serve {
-        /// Bind address. Non-loopback requires --allow-remote and auth keys.
+        /// Bind address. Non-loopback requires --allow-remote, auth keys, and
+        /// --tls-cert/--tls-key or --tls-proxy.
         #[arg(long, default_value = "127.0.0.1:7117")]
         addr: String,
-        /// Permit binding non-loopback addresses (TLS-terminate in front!).
+        /// Permit binding non-loopback addresses.
         #[arg(long)]
         allow_remote: bool,
+        /// PEM certificate chain. With --tls-key the listener speaks HTTPS
+        /// only; a changed pair is picked up without a restart.
+        #[arg(long, requires = "tls_key")]
+        tls_cert: Option<PathBuf>,
+        /// PEM private key for --tls-cert.
+        #[arg(long, requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        /// TLS is terminated in front of this listener.
+        #[arg(long)]
+        tls_proxy: bool,
         /// Disable authentication (loopback-only development escape hatch).
         #[arg(long)]
         no_auth: bool,
@@ -132,7 +150,8 @@ enum Commands {
         command: CheckpointCommands,
     },
     /// Serve this database to an MCP client over stdio (search, add
-    /// document, prove, session memory), all on one head.
+    /// document, prove, session memory), all on one head. Creates the database
+    /// if the path is missing or empty.
     Mcp {
         #[arg(long, default_value = "main")]
         head: String,
@@ -173,6 +192,12 @@ enum Commands {
     Hook {
         #[arg(long, default_value = "main")]
         head: String,
+        /// Sign each recorded commit with this ML-DSA-65 seed file.
+        #[arg(long)]
+        sign_key: Option<PathBuf>,
+        /// Whose data the runs hold, so erasing that subject reaches them.
+        #[arg(long)]
+        subject: Option<String>,
         #[command(subcommand)]
         command: Option<HookCommands>,
     },
@@ -183,6 +208,15 @@ enum Commands {
         #[command(subcommand)]
         command: RunsCommands,
     },
+    /// Save a folder or a server URL as the default store; without one, print
+    /// the store commands use and what named it.
+    Use {
+        #[arg(conflicts_with = "clear")]
+        store: Option<String>,
+        /// Forget the saved default.
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -192,6 +226,9 @@ enum HookCommands {
         #[arg(long, default_value = ".claude/settings.local.json")]
         settings: PathBuf,
     },
+    /// Import Claude Code session files as runs: one `.jsonl` file, or those
+    /// directly inside a folder.
+    Import { path: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -511,18 +548,26 @@ enum DbCommands {
         #[arg(long)]
         verify_only: bool,
     },
-    /// Consolidate loose blobs/objects into pack files, reclaiming the per-file
-    /// disk and inode overhead. Crash-safe; already-packed objects are untouched.
+    /// Merge each store's pack files into one, keeping one copy of every
+    /// object. Crash-safe: the merged pack is on disk before any is removed.
     Repack,
     /// List the internal pack files under blobs/ and objects/.
     Packs,
+    /// Report pack files whose index cannot be read. Dry-run by default: pass
+    /// --apply to rebuild each from the objects still whole in it.
+    Repair {
+        /// Rebuild the damaged packs (default: report only).
+        #[arg(long)]
+        apply: bool,
+    },
     /// Reclaim objects unreachable from any ref. Dry-run by default — pass
     /// --prune to actually delete.
     Gc {
         /// Delete unreachable objects (default: report only).
         #[arg(long)]
         prune: bool,
-        /// Protect objects modified within this many seconds of the run start.
+        /// Protect objects modified within this many seconds of the run start;
+        /// at least 600 with --prune.
         #[arg(long, default_value_t = 3600)]
         grace_secs: u64,
     },
@@ -546,6 +591,9 @@ enum DbCommands {
         #[arg(long, default_value = "NELEUS_DB_TOKEN")]
         token_env: String,
     },
+    /// Print the durability mode, or save one: full, barrier or os. A saved
+    /// mode applies from the next open.
+    Durability { mode: Option<String> },
 }
 
 #[derive(Debug, Subcommand)]
@@ -853,10 +901,23 @@ enum ProofCommands {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let Cli {
-        db: db_path,
+        db,
+        url,
         json: json_output,
         command,
     } = cli;
+    let (db_path, server) = match &command {
+        Commands::Use { .. } => (PathBuf::new(), None),
+        _ => match locate(url.as_deref(), db.as_deref(), &command) {
+            Ok(found) => found,
+            // An observer: a failure here must not stop or steer the agent.
+            Err(e) if matches!(command, Commands::Hook { command: None, .. }) => {
+                eprintln!("neleus-db hook: {e:#}");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        },
+    };
 
     match command {
         Commands::Db { command } => match command {
@@ -944,18 +1005,19 @@ fn main() -> Result<()> {
                     serde_json::json!({
                         "status": "ok",
                         "packed_objects": s.packed_objects(),
-                        "reclaimed_loose": s.reclaimed_loose(),
+                        "merged_packs": s.merged_packs(),
                         "pack_bytes": s.pack_bytes(),
                     }),
                     &format!(
-                        "repacked {} objects ({} bytes), removed {} loose files",
+                        "repacked {} objects ({} bytes) from {} packs",
                         s.packed_objects(),
                         s.pack_bytes(),
-                        s.reclaimed_loose()
+                        s.merged_packs()
                     ),
                 )?;
             }
             DbCommands::Packs => {
+                neleus_db::db::check_format(&db_path)?;
                 let mut groups = serde_json::Map::new();
                 let mut lines = Vec::new();
                 for store in ["blobs", "objects"] {
@@ -983,11 +1045,62 @@ fn main() -> Result<()> {
                     &text,
                 )?;
             }
+            DbCommands::Repair { apply } => {
+                let found = Database::repair(&db_path, apply)?;
+                let list: Vec<_> = found
+                    .iter()
+                    .map(|d| {
+                        serde_json::json!({
+                            "pack": d.path.display().to_string(),
+                            "reason": d.why,
+                            "objects": d.kept,
+                            "complete": d.complete,
+                        })
+                    })
+                    .collect();
+                let lines: Vec<String> = found
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "{}: {} {} objects{}",
+                            d.why,
+                            if apply { "kept" } else { "would keep" },
+                            d.kept,
+                            if d.complete {
+                                ""
+                            } else {
+                                "; it is cut short, so any past the cut are gone"
+                            }
+                        )
+                    })
+                    .collect();
+                let text = if lines.is_empty() {
+                    "no damaged packs".to_string()
+                } else {
+                    lines.join("\n")
+                };
+                emit(
+                    json_output,
+                    serde_json::json!({"status": "ok", "applied": apply, "damaged": list}),
+                    &text,
+                )?;
+            }
             DbCommands::Gc { prune, grace_secs } => {
                 let engine = neleus_db::engine::Engine::open(&db_path)?;
                 let grace = std::time::Duration::from_secs(grace_secs);
                 let stats = neleus_db::gc::gc(engine.db(), prune, grace)?;
                 let (index_files, index_bytes) = engine.prune_index(prune, grace)?;
+                let erased_stored = match (stats.erased_stored.len(), stats.pruned) {
+                    (0, _) => String::new(),
+                    (n, true) => format!(
+                        "; removed {n} blobs an erasure took that a restore or a peer \
+                         brought back (--json lists them)"
+                    ),
+                    (n, false) => format!(
+                        "; {n} blobs an erasure took are stored again, brought back by a \
+                         restore or a peer: --prune removes them (--json lists them)"
+                    ),
+                };
                 emit(
                     json_output,
                     serde_json::json!({
@@ -999,10 +1112,11 @@ fn main() -> Result<()> {
                         "skipped_recent": stats.skipped_recent,
                         "index_files": index_files,
                         "index_bytes": index_bytes,
+                        "erased_stored": stats.erased_stored.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
                     }),
                     &format!(
                         "{} {} unreachable objects ({} bytes), {} reachable, {} protected by grace; \
-                         {index_files} unused index files ({index_bytes} bytes)",
+                         {index_files} unused index files ({index_bytes} bytes){erased_stored}",
                         if stats.pruned {
                             "pruned"
                         } else {
@@ -1028,7 +1142,6 @@ fn main() -> Result<()> {
                     json_output,
                     serde_json::json!({
                         "objects_added": report.objects_added,
-                        "packs_copied": report.packs_copied,
                         "refs_updated": report.refs_updated,
                         "refs_skipped": report.refs_skipped,
                         "checkpoints_updated": report.checkpoints_updated,
@@ -1060,6 +1173,13 @@ fn main() -> Result<()> {
                         &response,
                     )?;
                 }
+            }
+            DbCommands::Durability { mode } => {
+                if let Some(mode) = &mode {
+                    neleus_db::db::set_durability(&db_path, mode)?;
+                }
+                let mode = neleus_db::db::durability(&db_path)?;
+                emit(json_output, serde_json::json!({"durability": mode}), &mode)?;
             }
         },
         Commands::Blob { command } => {
@@ -1116,9 +1236,8 @@ fn main() -> Result<()> {
                         acl,
                         subject: None,
                     };
-                    let h = db
-                        .manifest_store
-                        .put_doc_manifest_from_bytes_with_metadata(
+                    let h = db.stage_manifest(&head, || {
+                        db.manifest_store.put_doc_manifest_from_bytes_with_metadata(
                             &db.blob_store.for_head(&head),
                             source,
                             &bytes,
@@ -1129,7 +1248,8 @@ fn main() -> Result<()> {
                             },
                             None,
                             Some(metadata),
-                        )?;
+                        )
+                    })?;
                     emit(
                         json_output,
                         serde_json::json!({"manifest_hash": h.to_string(), "source_file": file}),
@@ -1208,7 +1328,7 @@ fn main() -> Result<()> {
                         origin: None,
                         raw: None,
                     };
-                    let h = db.manifest_store.put_manifest(&run)?;
+                    let h = db.stage_manifest(&head, || db.manifest_store.put_manifest(&run))?;
                     emit(
                         json_output,
                         serde_json::json!({"manifest_hash": h.to_string(), "prompt_file": prompt_file}),
@@ -1552,115 +1672,112 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Proof { command } => {
-            let db = Database::open(&db_path)?;
-            match command {
-                ProofCommands::State {
-                    head,
-                    key,
-                    key_encoding,
-                } => {
-                    let key_bytes = decode_key(&key, &key_encoding)?;
-                    let root = resolve_state_root(&db, &head)?;
-                    let proof = db.state_store.proof(root, &key_bytes)?;
-                    let verified = db.state_store.verify_proof(root, &key_bytes, &proof);
-                    let out = serde_json::json!({
-                        "root_hash": root.to_string(),
-                        "key": BASE64.encode(&key_bytes),
-                        "proof": proof,
-                        "verified": verified,
-                    });
-                    println!("{}", serde_json::to_string_pretty(&out)?);
-                }
-                ProofCommands::Chunk {
-                    head,
-                    chunk,
-                    include_content,
-                    anchor_head,
-                    out,
-                } => {
-                    let engine = neleus_db::Engine::new(db);
-                    let commit = engine.resolve_commit(&head)?;
-                    let chunk_hash: Hash = chunk.parse()?;
-                    let proof = match anchor_head {
-                        Some(h) => {
-                            engine.prove_anchored(&h, commit, chunk_hash, include_content)?
-                        }
-                        None => engine.prove(commit, chunk_hash, include_content)?,
-                    };
-                    let bytes = neleus_db::canonical::to_cbor(&proof)?;
-                    match out {
-                        Some(path) => {
-                            fs::write(&path, &bytes)?;
-                            emit(
-                                json_output,
-                                serde_json::json!({
-                                    "proof": path,
-                                    "commit": commit.to_string(),
-                                    "chunk": chunk_hash.to_string(),
-                                    "bytes": bytes.len(),
-                                }),
-                                &format!("wrote {} byte proof to {}", bytes.len(), path.display()),
-                            )?;
-                        }
-                        None => {
-                            println!(
-                                "{}",
-                                serde_json::json!({
-                                    "commit": commit.to_string(),
-                                    "chunk": chunk_hash.to_string(),
-                                    "proof_cbor": BASE64.encode(&bytes),
-                                })
-                            );
-                        }
-                    }
-                }
-                ProofCommands::VerifyChunk { input, public_key } => {
-                    let bytes = fs::read(&input)?;
-                    let proof: neleus_db::ChunkProof = from_cbor(&bytes)?;
-                    let verifier = public_key
-                        .as_deref()
-                        .map(neleus_db::signing::MlDsaVerifier::from_public_hex)
-                        .transpose()?;
-                    match neleus_db::retrieval_proof::verify_chunk_proof_with(
-                        &proof,
-                        verifier.as_ref(),
-                    ) {
-                        Ok(kind) => emit(
+        Commands::Proof { command } => match command {
+            ProofCommands::State {
+                head,
+                key,
+                key_encoding,
+            } => {
+                let db = Database::open(&db_path)?;
+                let key_bytes = decode_key(&key, &key_encoding)?;
+                let root = resolve_state_root(&db, &head)?;
+                let proof = db.state_store.proof(root, &key_bytes)?;
+                let verified = db.state_store.verify_proof(root, &key_bytes, &proof);
+                let out = serde_json::json!({
+                    "root_hash": root.to_string(),
+                    "key": BASE64.encode(&key_bytes),
+                    "proof": proof,
+                    "verified": verified,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
+            ProofCommands::Chunk {
+                head,
+                chunk,
+                include_content,
+                anchor_head,
+                out,
+            } => {
+                let engine = neleus_db::Engine::open(&db_path)?;
+                let commit = engine.resolve_commit(&head)?;
+                let chunk_hash: Hash = chunk.parse()?;
+                let proof = match anchor_head {
+                    Some(h) => engine.prove_anchored(&h, commit, chunk_hash, include_content)?,
+                    None => engine.prove(commit, chunk_hash, include_content)?,
+                };
+                let bytes = neleus_db::canonical::to_cbor(&proof)?;
+                match out {
+                    Some(path) => {
+                        fs::write(&path, &bytes)?;
+                        emit(
                             json_output,
                             serde_json::json!({
-                                "valid": true,
-                                "anchor": kind,
-                                "checkpoint": proof.anchor_checkpoint().map(|h| h.to_string()),
-                                "commit": proof.commit.to_string(),
-                                "chunk": proof.chunk_hash.to_string(),
+                                "proof": path,
+                                "commit": commit.to_string(),
+                                "chunk": chunk_hash.to_string(),
+                                "bytes": bytes.len(),
                             }),
-                            &format!(
-                                "VALID: chunk {} was reachable from commit {} (via a {} manifest){}",
-                                proof.chunk_hash,
-                                proof.commit,
-                                kind,
-                                match proof.anchor_checkpoint() {
-                                    Some(c) => format!("; commit is in checkpoint {c}'s log"),
-                                    None => String::new(),
-                                }
-                            ),
-                        )?,
-                        Err(e) => {
-                            emit(
-                                json_output,
-                                serde_json::json!({"valid": false, "error": e.to_string()}),
-                                &format!("INVALID: {e}"),
-                            )?;
-                            std::process::exit(1);
-                        }
+                            &format!("wrote {} byte proof to {}", bytes.len(), path.display()),
+                        )?;
+                    }
+                    None => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "commit": commit.to_string(),
+                                "chunk": chunk_hash.to_string(),
+                                "proof_cbor": BASE64.encode(&bytes),
+                            })
+                        );
                     }
                 }
             }
-        }
+            ProofCommands::VerifyChunk { input, public_key } => {
+                let bytes = fs::read(&input)?;
+                let proof: neleus_db::ChunkProof = from_cbor(&bytes)?;
+                let verifier = public_key
+                    .as_deref()
+                    .map(neleus_db::signing::MlDsaVerifier::from_public_hex)
+                    .transpose()?;
+                match neleus_db::retrieval_proof::verify_chunk_proof_with(&proof, verifier.as_ref())
+                {
+                    Ok(kind) => emit(
+                        json_output,
+                        serde_json::json!({
+                            "valid": true,
+                            "anchor": kind,
+                            "checkpoint": proof.anchor_checkpoint().map(|h| h.to_string()),
+                            "commit": proof.commit.to_string(),
+                            "chunk": proof.chunk_hash.to_string(),
+                        }),
+                        &format!(
+                            "VALID: chunk {} was reachable from commit {} (via a {} manifest){}",
+                            proof.chunk_hash,
+                            proof.commit,
+                            kind,
+                            match proof.anchor_checkpoint() {
+                                Some(c) => format!("; commit is in checkpoint {c}'s log"),
+                                None => String::new(),
+                            }
+                        ),
+                    )?,
+                    Err(e) => {
+                        emit(
+                            json_output,
+                            serde_json::json!({"valid": false, "error": e.to_string()}),
+                            &format!("INVALID: {e}"),
+                        )?;
+                        std::process::exit(1);
+                    }
+                }
+            }
+        },
         Commands::Serve {
             addr,
             allow_remote,
+            tls_cert,
+            tls_key,
+            tls_proxy,
             no_auth,
             cors_origin,
             open,
@@ -1668,6 +1785,11 @@ fn main() -> Result<()> {
             sign_key,
         } => {
             let engine = neleus_db::Engine::open(&db_path)?;
+            let tls = tls_cert.zip(tls_key);
+            let (http, neleus) = match tls {
+                Some(_) => ("https", "neleuss"),
+                None => ("http", "neleus"),
+            };
             let handle = neleus_db::server::start(
                 engine,
                 neleus_db::server::ServerConfig {
@@ -1677,9 +1799,11 @@ fn main() -> Result<()> {
                     cors_origin,
                     bootstrap: !no_bootstrap,
                     audit_signing_key: sign_key.clone(),
+                    tls,
+                    tls_proxy,
                 },
             )?;
-            let url = format!("http://{}/", handle.addr);
+            let url = format!("{http}://{}/", handle.addr);
             eprintln!(
                 "neleus-db {} — ready (Ctrl-C to stop)",
                 env!("CARGO_PKG_VERSION")
@@ -1688,10 +1812,10 @@ fn main() -> Result<()> {
             eprintln!("  Console             {url}");
             match &handle.bootstrap_token {
                 Some(tok) => {
-                    eprintln!("  Connection string   neleus://{tok}@{}", handle.addr);
+                    eprintln!("  Connection string   {neleus}://{tok}@{}", handle.addr);
                     eprintln!();
                     eprintln!(
-                        "  Paste it into any SDK, e.g.  neleus.connect(\"neleus://…\")  /  export NELEUS_URL=…"
+                        "  Paste it into any SDK, e.g.  neleus.connect(\"{neleus}://…\")  /  export NELEUS_URL=…"
                     );
                     eprintln!(
                         "  This loopback token is admin and resets on restart. For apps/CI mint a"
@@ -1699,7 +1823,7 @@ fn main() -> Result<()> {
                     eprintln!("  durable key:  neleus-db auth add-key --id app --role writer");
                 }
                 None => {
-                    eprintln!("  Connection string   neleus://<token>@{}", handle.addr);
+                    eprintln!("  Connection string   {neleus}://<token>@{}", handle.addr);
                     eprintln!(
                         "  Use an API key:     neleus-db auth add-key --id app --role writer"
                     );
@@ -1979,6 +2103,19 @@ fn main() -> Result<()> {
             }
         },
         Commands::Mcp { head } => {
+            if let Some(server) = &server {
+                let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
+                return neleus_db::mcp::serve_remote(server, &head, input, output);
+            }
+            // Only a missing or empty path: a database that lost its config must still fail.
+            let fresh = match std::fs::read_dir(&db_path) {
+                Ok(mut entries) => entries.next().is_none(),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            if fresh {
+                Database::init(&db_path)?;
+                eprintln!("created database at {}", db_path.display());
+            }
             let engine = neleus_db::Engine::open(&db_path)?;
             neleus_db::mcp::serve(
                 &engine,
@@ -2227,16 +2364,70 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Hook { head, command } => match command {
-            Some(HookCommands::Install { settings }) => hook_install(&db_path, &head, &settings)?,
-            // An observer: a failure here must not stop or steer the agent.
-            None => {
-                if let Err(e) = hook_record(&db_path, &head) {
-                    eprintln!("neleus-db hook: {e:#}");
+        Commands::Hook {
+            head,
+            sign_key,
+            subject,
+            command,
+        } => {
+            let store = (db_path.as_path(), server.as_ref());
+            let subject = subject.as_deref();
+            let sign_key = match (&server, sign_key.as_deref()) {
+                (Some(_), Some(_)) => Err(anyhow!(
+                    "--sign-key does not apply to a server URL: the server signs its own commits"
+                )),
+                (_, key) => Ok(key),
+            };
+            match command {
+                Some(HookCommands::Install { settings }) => {
+                    hook_install(store, &head, subject, sign_key?, &settings)?
+                }
+                Some(HookCommands::Import { path }) => {
+                    hook_import(store, &head, subject, sign_key?, &path)?
+                }
+                // An observer: a failure here must not stop or steer the agent.
+                None => {
+                    let recorded = sign_key.and_then(|key| match &server {
+                        Some(server) => hook_send(server, &head, subject),
+                        None => hook_record(&db_path, &head, subject, key),
+                    });
+                    if let Err(e) = recorded {
+                        eprintln!("neleus-db hook: {e:#}");
+                    }
                 }
             }
+        }
+        Commands::Runs { head, command } => match &server {
+            Some(server) => run_runs_at(server, &head, json_output, command)?,
+            None => run_runs(&db_path, &head, json_output, command)?,
         },
-        Commands::Runs { head, command } => run_runs(&db_path, &head, json_output, command)?,
+        Commands::Use { store, clear } => {
+            use neleus_db::remote::Store;
+            if clear {
+                neleus_db::remote::clear_default()?;
+                return emit(json_output, serde_json::json!({"cleared": true}), "cleared");
+            }
+            let (store, source) = match store {
+                Some(store) => (neleus_db::remote::save_default(&store)?, None),
+                None => {
+                    let found = neleus_db::remote::resolve(url.as_deref(), db.as_deref())?;
+                    (found.store, Some(found.source))
+                }
+            };
+            let (kind, key, place) = match &store {
+                Store::Server(server) => ("server", "url", server.url.clone()),
+                Store::Folder(path) => ("folder", "db", path.display().to_string()),
+            };
+            let text = match &source {
+                Some(source) => format!("{kind} {place} ({source})"),
+                None => format!("saved {kind} {place}"),
+            };
+            emit(
+                json_output,
+                serde_json::json!({"store": kind, key: place, "source": source}),
+                &text,
+            )?;
+        }
         Commands::Session { command } => {
             let db = Database::open(&db_path)?;
             let sessions = neleus_db::SessionStore::new(&db);
@@ -2333,6 +2524,53 @@ fn main() -> Result<()> {
 
     std::io::stdout().flush()?;
     Ok(())
+}
+
+/// The folder a command works on, or the server for the commands that take one.
+fn locate(
+    url: Option<&str>,
+    db: Option<&std::path::Path>,
+    command: &Commands,
+) -> Result<(PathBuf, Option<neleus_db::remote::Server>)> {
+    use neleus_db::remote::Store;
+    let takes_server = matches!(
+        command,
+        Commands::Runs { .. } | Commands::Hook { .. } | Commands::Mcp { .. }
+    );
+    let reads_no_store = matches!(
+        command,
+        Commands::Key { .. }
+            | Commands::Witness { .. }
+            | Commands::Proof {
+                command: ProofCommands::VerifyChunk { .. }
+            }
+            | Commands::Db {
+                command: DbCommands::Init { .. }
+                    | DbCommands::Unpack {
+                        verify_only: true,
+                        ..
+                    }
+            }
+    );
+    // `witness` has a `--url` of its own, which is not a store.
+    if reads_no_store {
+        return Ok((db.map(PathBuf::from).unwrap_or_default(), None));
+    }
+    match (neleus_db::remote::resolve(url, db)?.store, db) {
+        (Store::Folder(path), _) => Ok((path, None)),
+        (Store::Server(server), db) if takes_server => {
+            Ok((db.map(PathBuf::from).unwrap_or_default(), Some(server)))
+        }
+        (Store::Server(_), Some(db)) => Ok((db.to_path_buf(), None)),
+        // A `--url` given to this command is not passed over for a folder.
+        (Store::Server(server), None) => match neleus_db::remote::folder()? {
+            Some(folder) if url.is_none() => Ok((folder, None)),
+            _ => Err(anyhow!(
+                "this command works on a local folder, and the store is the server {}; pass --db <folder> or set NELEUS_DB",
+                server.url
+            )),
+        },
+    }
 }
 
 fn resolve_state_root(db: &Database, head: &str) -> Result<Hash> {
@@ -2453,20 +2691,96 @@ const HOOK_EVENTS: [&str; 5] = [
     "SubagentStop",
 ];
 
-fn hook_record(db_path: &std::path::Path, head: &str) -> Result<()> {
+// With a bad key this fails, so nothing is stored unsigned in its place.
+fn hook_engine(
+    db_path: &std::path::Path,
+    sign_key: Option<&std::path::Path>,
+) -> Result<neleus_db::Engine> {
+    let signer = sign_key
+        .map(neleus_db::signing::MlDsaSigner::from_seed_file)
+        .transpose()?;
+    let mut engine = neleus_db::Engine::open(db_path)?;
+    if let Some(signer) = signer {
+        engine.set_commit_signer(std::sync::Arc::new(signer));
+    }
+    Ok(engine)
+}
+
+fn hook_record(
+    db_path: &std::path::Path,
+    head: &str,
+    subject: Option<&str>,
+    sign_key: Option<&std::path::Path>,
+) -> Result<()> {
+    let engine = hook_engine(db_path, sign_key)?;
     let event: serde_json::Value = serde_json::from_reader(std::io::stdin())?;
-    let engine = neleus_db::Engine::open(db_path)?;
     let db = engine.db();
     let now = neleus_db::clock::now_unix()?;
     let gate = || enforce_cli_write(db, "runs", head, true);
-    let Some(run) = neleus_db::ingest::from_hook(db, head, &event, now, gate)? else {
-        return Ok(());
-    };
-    neleus_db::runs::record(&engine, head, "hook", "claude-code hook", &[run], true)?;
+    neleus_db::ingest::hook(&engine, head, subject, "hook", &event, now, gate)?;
     Ok(())
 }
 
-fn hook_install(db_path: &std::path::Path, head: &str, settings: &std::path::Path) -> Result<()> {
+fn hook_send(server: &neleus_db::remote::Server, head: &str, subject: Option<&str>) -> Result<()> {
+    let event: serde_json::Value = serde_json::from_reader(std::io::stdin())?;
+    neleus_db::remote::hook(server, head, subject, &event)
+}
+
+fn hook_import(
+    (db_path, server): (&std::path::Path, Option<&neleus_db::remote::Server>),
+    head: &str,
+    subject: Option<&str>,
+    sign_key: Option<&std::path::Path>,
+    path: &std::path::Path,
+) -> Result<()> {
+    let mut files = match path.is_dir() {
+        true => fs::read_dir(path)?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "jsonl"))
+            .collect(),
+        false => vec![path.to_path_buf()],
+    };
+    if files.is_empty() {
+        return Err(anyhow!("no .jsonl session files in {}", path.display()));
+    }
+    // Oldest first, so commits follow the order the sessions ran in.
+    files.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+    let (added, left_out, unreadable) = match server {
+        Some(server) => neleus_db::remote::import(server, head, subject, &files)?,
+        None => {
+            let engine = hook_engine(db_path, sign_key)?;
+            enforce_cli_write(engine.db(), "runs", head, true)?;
+            let mut seen = neleus_db::ingest::Seen::default();
+            let (mut added, mut unreadable) = (0, 0);
+            for file in &files {
+                let bytes = fs::read(file).map_err(|e| anyhow!("{}: {e}", file.display()))?;
+                let text = String::from_utf8_lossy(&bytes);
+                let found =
+                    neleus_db::ingest::import(&engine, head, subject, "import", &text, &mut seen)?;
+                added += found.added;
+                unreadable += found.unreadable;
+                seen.next_file();
+            }
+            let left_out = seen.hooked.values().filter(|known| **known).count();
+            (added, left_out, unreadable)
+        }
+    };
+    println!(
+        "{added} runs added from {} files; {left_out} sessions left out (recorded by the hook); {unreadable} lines unreadable",
+        files.len(),
+    );
+    Ok(())
+}
+
+fn hook_install(
+    (db_path, server): (&std::path::Path, Option<&neleus_db::remote::Server>),
+    head: &str,
+    subject: Option<&str>,
+    sign_key: Option<&std::path::Path>,
+    settings: &std::path::Path,
+) -> Result<()> {
     let quote = |p: &std::path::Path| -> Result<String> {
         let p = p.to_str().ok_or_else(|| anyhow!("path is not UTF-8"))?;
         if p.contains('\'') {
@@ -2474,12 +2788,44 @@ fn hook_install(db_path: &std::path::Path, head: &str, settings: &std::path::Pat
         }
         Ok(format!("'{p}'"))
     };
-    let command = format!(
-        "{} --db {} hook --head {}",
+    let store = match server {
+        // The settings file is read by more than its owner.
+        Some(server) if server.token_in_url => {
+            return Err(anyhow!(
+                "the server URL carries a token, and a hook command must not: save it with \
+                 `neleus-db use <url>` or set NELEUS_DB_TOKEN, then pass the URL without it"
+            ));
+        }
+        // Either would end its request header early and start another.
+        Some(_)
+            if [Some(head), subject]
+                .iter()
+                .flatten()
+                .any(|v| v.contains(['\r', '\n'])) =>
+        {
+            return Err(anyhow!("--head and --subject take no line break"));
+        }
+        Some(server) => format!("--url {}", quote(std::path::Path::new(&server.url))?),
+        None => format!("--db {}", quote(&fs::canonicalize(db_path)?)?),
+    };
+    let base = format!(
+        "{} {store} hook --head {}",
         quote(&std::env::current_exe()?)?,
-        quote(&fs::canonicalize(db_path)?)?,
         quote(std::path::Path::new(head))?
     );
+    let mut command = base.clone();
+    // Both checked here because the hook itself fails silently.
+    if let Some(subject) = subject {
+        if subject.len() > 256 {
+            return Err(anyhow!("subject exceeds 256 bytes"));
+        }
+        command += &format!(" --subject {}", quote(std::path::Path::new(subject))?);
+    }
+    if let Some(key) = sign_key {
+        neleus_db::signing::MlDsaSigner::from_seed_file(key)?;
+        command += &format!(" --sign-key {}", quote(&fs::canonicalize(key)?)?);
+    }
+    let flagged = format!("{base} --");
     let mut root: serde_json::Value = match fs::read_to_string(settings) {
         Ok(text) => serde_json::from_str(&text)
             .map_err(|e| anyhow!("{} is not valid JSON: {e}", settings.display()))?,
@@ -2492,7 +2838,7 @@ fn hook_install(db_path: &std::path::Path, head: &str, settings: &std::path::Pat
             settings.display()
         ));
     }
-    let mut added = 0;
+    let (mut added, mut updated) = (0, 0);
     for event in HOOK_EVENTS {
         let groups = &mut root["hooks"][event];
         if groups.is_null() {
@@ -2501,7 +2847,26 @@ fn hook_install(db_path: &std::path::Path, head: &str, settings: &std::path::Pat
         let groups = groups
             .as_array_mut()
             .ok_or_else(|| anyhow!("hooks.{event} is not a list"))?;
-        if groups.iter().any(|g| g.to_string().contains(&command)) {
+        // An earlier install for this store and head is rewritten in place:
+        // a second hook would record each event twice, one copy unsigned.
+        let mut found = false;
+        for hook in groups
+            .iter_mut()
+            .filter_map(|g| g.get_mut("hooks")?.as_array_mut())
+            .flatten()
+        {
+            let ours = hook["command"]
+                .as_str()
+                .is_some_and(|c| c == base || c.starts_with(&flagged));
+            if ours {
+                found = true;
+                if hook["command"] != command.as_str() {
+                    hook["command"] = serde_json::json!(command);
+                    updated += 1;
+                }
+            }
+        }
+        if found {
             continue;
         }
         // Background, so a slow disk never holds the agent up.
@@ -2510,7 +2875,7 @@ fn hook_install(db_path: &std::path::Path, head: &str, settings: &std::path::Pat
         ]}));
         added += 1;
     }
-    if added > 0 {
+    if added + updated > 0 {
         if let Some(dir) = settings.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -2525,7 +2890,10 @@ fn hook_install(db_path: &std::path::Path, head: &str, settings: &std::path::Pat
         }
         fs::rename(&tmp, &target)?;
     }
-    println!("{added} hooks added to {}", settings.display());
+    println!(
+        "{added} hooks added, {updated} updated in {}",
+        settings.display()
+    );
     Ok(())
 }
 
@@ -2636,19 +3004,9 @@ fn run_runs(
             };
             let v: serde_json::Value = serde_json::from_str(&text)?;
             enforce_cli_write(db, "runs", head, runs::has_provenance(&v))?;
-            let run = runs::build(db, head, &v, neleus_db::clock::now_unix()?)?;
-            let message = match v["message"].as_str() {
-                Some(m) => m.to_string(),
-                None => format!("{} run", run.model),
-            };
             let author = v["author"].as_str().unwrap_or("cli");
-            let (manifest, commit) = if v["commit"].as_bool().unwrap_or(true) {
-                let (hashes, commit) =
-                    runs::record(&engine, head, author, &message, &[run], false)?;
-                (hashes[0], commit)
-            } else {
-                (db.manifest_store.put_manifest(&run)?, None)
-            };
+            let now = neleus_db::clock::now_unix()?;
+            let (manifest, commit) = runs::put(&engine, head, author, &v, now)?;
             print(
                 json!({"manifest": manifest.to_string(), "commit": commit.map(|c| c.to_string())}),
             )
@@ -2721,6 +3079,91 @@ fn run_runs(
             print(runs::lesson(&engine, head, "cli", None, &v)?)
         }
     }
+}
+
+/// `run_runs` against a server: each subcommand is one route, printed alike.
+fn run_runs_at(
+    server: &neleus_db::remote::Server,
+    head: &str,
+    json_output: bool,
+    command: RunsCommands,
+) -> Result<()> {
+    use serde_json::json;
+    let ask = |path: &str, fields: serde_json::Value| -> Result<serde_json::Value> {
+        server.post_json(path, &neleus_db::remote::on_head(head, &fields))
+    };
+    let save = |path: &str, fields: serde_json::Value, out: &PathBuf| -> Result<usize> {
+        let bytes = server.post(path, &neleus_db::remote::on_head(head, &fields))?;
+        fs::write(out, &bytes)?;
+        Ok(bytes.len())
+    };
+    let answer = match command {
+        RunsCommands::Put { file } => {
+            let text = if file.as_os_str() == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else {
+                fs::read_to_string(&file)?
+            };
+            ask("/v1/runs", serde_json::from_str(&text)?)?
+        }
+        RunsCommands::List { filters } => ask("/v1/runs/list", where_json(&filters)?)?,
+        RunsCommands::Show { run, trace } => {
+            let shown = ask("/v1/runs/show", json!({"run": run, "trace": trace}))?;
+            if !json_output {
+                print_timeline(&shown);
+                return Ok(());
+            }
+            shown
+        }
+        RunsCommands::Report {
+            trace,
+            out,
+            no_content,
+            withhold,
+        } => {
+            let fields = json!({"trace": trace, "no_content": no_content, "withhold": withhold});
+            save("/v1/runs/report", fields, &out)?;
+            json!({"out": out, "trace": trace})
+        }
+        RunsCommands::Stats { group_by, filters } => {
+            let mut v = where_json(&filters)?;
+            v["group_by"] = json!(group_by);
+            ask("/v1/runs/stats", v)?
+        }
+        RunsCommands::Diff { a, b } => ask("/v1/runs/diff", json!({"a": a, "b": b}))?,
+        RunsCommands::Label { run, label } => {
+            ask("/v1/runs/label", json!({"run": run, "label": label}))?
+        }
+        RunsCommands::Export {
+            filters,
+            content,
+            out,
+        } => {
+            let mut v = where_json(&filters)?;
+            v["content"] = json!(content);
+            let bytes = save("/v1/runs/export", v, &out)?;
+            json!({"out": out, "bytes": bytes})
+        }
+        RunsCommands::Dataset {
+            name,
+            show,
+            filters,
+        } => match name {
+            Some(name) => {
+                let mut v = where_json(&filters)?;
+                v["name"] = json!(name);
+                ask("/v1/runs/dataset", v)?
+            }
+            None => ask("/v1/runs/datasets", json!({"dataset": show}))?,
+        },
+        RunsCommands::Fixture { run } => ask("/v1/runs/fixture", json!({"run": run}))?,
+        RunsCommands::Lesson {
+            text,
+            runs: sources,
+        } => ask("/v1/runs/lesson", json!({"text": text, "runs": sources}))?,
+    };
+    println!("{}", serde_json::to_string_pretty(&answer)?);
+    Ok(())
 }
 
 fn enforce_cli_write(db: &Database, op: &str, head: &str, has_provenance: bool) -> Result<()> {

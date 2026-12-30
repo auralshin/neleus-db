@@ -88,8 +88,13 @@ impl ObjectStore {
         Ok(bytes.into_owned())
     }
 
-    pub fn refresh_packs(&self) {
-        self.cas.refresh_packs();
+    pub(crate) fn cas(&self) -> &CasStore {
+        &self.cas
+    }
+
+    /// Read every pack's index again; fails on one that cannot be read.
+    pub fn reload(&self) -> Result<()> {
+        self.cas.reload()
     }
 
     pub fn exists(&self, hash: Hash) -> bool {
@@ -114,8 +119,6 @@ impl ObjectStore {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use serde::{Deserialize, Serialize};
     use tempfile::TempDir;
 
@@ -169,9 +172,7 @@ mod tests {
 
         let hash = store.put_serialized(b"manifest:", &Obj { x: 7 }).unwrap();
 
-        let cas = CasStore::new(dir.path());
-        let path = cas.path_for(hash);
-        fs::write(path, b"tampered").unwrap();
+        CasStore::new(dir.path()).damage(hash);
 
         assert!(
             store

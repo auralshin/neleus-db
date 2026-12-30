@@ -11,8 +11,8 @@ Embeddings are yours: neleus never calls a model. Give an SDK client an
 `embed` function and it cuts each document, stores a vector per chunk, and
 embeds each query; or send `chunks` with vectors yourself
 ([docs/http-api.md](docs/http-api.md)). Without vectors, search is keyword
-only: `semantic` mode is BM25. TLS is terminated by a proxy in
-front of `serve`.
+only: `semantic` mode is BM25. `serve` speaks TLS 1.3 itself with
+`--tls-cert` and `--tls-key`, or sits behind a proxy that terminates it.
 
 ## Pick a path
 
@@ -59,8 +59,8 @@ Client::connect(url)?.with_embedder(|texts| my_embed(texts))                    
 ```
 
 The key comes from `OPENAI_API_KEY`; pass `base_url` / `baseUrl` for Voyage,
-Ollama, vLLM, LiteLLM and the like. The Rust client is http-only, so it takes
-a function and has no built-in caller. With an embedder, chunks are cut in the
+Ollama, vLLM, LiteLLM and the like. The Rust client has no built-in caller,
+so it takes a function. With an embedder, chunks are cut in the
 SDK by characters (`chunk_size` 512, `overlap` 64 by default).
 
 Default port is 7117. With no argument, Python and TypeScript read
@@ -167,6 +167,10 @@ let proof = engine.prove(found.commit, found.hits[0].chunk_hash, true)?;
 neleus_db::verify_chunk_proof(&proof)?;
 ```
 
+A loop of separate puts goes inside `engine.db().batch(|| { ... })`: what it
+stores is written as one pack per store and flushed once. It covers the
+calling thread only, and an erasure waits until it returns.
+
 To sign commits, call `engine.set_commit_signer` with an `MlDsaSigner`
 (`MlDsaSigner::from_seed_file`, key from `neleus-db key generate --out k.key`).
 
@@ -228,7 +232,9 @@ Keep receipts as JSON lines and reconcile them with a bundle:
 
 **Signed requests.** `auth add-key ... --client-key <hex>` makes that key sign
 every search (`clientKey` in TypeScript, `with_client_key` in Rust; the
-stdlib Python SDK cannot sign). Unsigned searches by it are refused.
+stdlib Python SDK cannot sign). Unsigned searches by it are refused. A signed
+request is served once per head: sent again it gets 400, so a retry is signed
+anew (the SDKs pick a new nonce on every call).
 `neleus-verify <bundle> --client-key <hex>` checks each signature is on the
 search its record describes.
 

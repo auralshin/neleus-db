@@ -107,7 +107,26 @@ pub struct Engine {
     /// Last erasure marker seen; a change means the caches may hold erased text.
     epoch: Mutex<Vec<u8>>,
     recorder: recorder::Recorder,
-    runs: RwLock<HashMap<Hash, Arc<crate::runs::Info>>>,
+    served: Mutex<HashMap<String, Served>>,
+    /// Per head, held by a signed search while it reads the records for `served`.
+    reading_served: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    runs: RwLock<crate::runs::Cache>,
+}
+
+/// A client's verified signature on a search, and the exact bytes it covers.
+#[derive(Debug, Clone)]
+pub struct SignedSearch {
+    pub body: String,
+    pub mu: Vec<u8>,
+    pub key_id: String,
+    pub signature: Vec<u8>,
+}
+
+/// The signed requests on a head's record chain, up to `tip`.
+#[derive(Default)]
+struct Served {
+    tip: Option<Hash>,
+    mus: HashSet<Vec<u8>>,
 }
 
 impl Engine {
@@ -122,12 +141,14 @@ impl Engine {
             heads: RwLock::new(HashMap::new()),
             epoch: Mutex::new(Vec::new()),
             recorder: recorder::Recorder::default(),
-            runs: RwLock::new(HashMap::new()),
+            served: Mutex::default(),
+            reading_served: Mutex::default(),
+            runs: RwLock::default(),
         }
     }
 
     /// Decoded runs by hash; cleared when an erasure is seen.
-    pub(crate) fn run_cache(&self) -> &RwLock<HashMap<Hash, Arc<crate::runs::Info>>> {
+    pub(crate) fn run_cache(&self) -> &RwLock<crate::runs::Cache> {
         &self.runs
     }
 
@@ -177,11 +198,13 @@ impl Engine {
         message: &str,
         manifests: Vec<Hash>,
     ) -> Result<CommitHash> {
-        let commit = self
-            .db
-            .create_commit_at_head(head, author, message, manifests)?;
-        self.ensure_indexed(commit)?;
-        Ok(commit)
+        crate::atomic::batched(|| {
+            let commit = self
+                .db
+                .create_commit_at_head(head, author, message, manifests)?;
+            self.ensure_indexed(commit)?;
+            Ok(commit)
+        })
     }
 
     /// [`Self::put_document`] for a document the caller already cut, with an
@@ -208,16 +231,18 @@ impl Engine {
                 ));
             }
         }
-        let manifest = self.db.manifest_store.put_doc_manifest_from_chunks(
-            &self.db.blob_store.for_head(head),
-            source.to_string(),
-            original,
-            chunks,
-            embeddings,
-            metadata,
-        )?;
-        let commit = self.commit(head, author, &format!("ingest {source}"), vec![manifest])?;
-        Ok((manifest, commit))
+        crate::atomic::batched(|| {
+            let manifest = self.db.manifest_store.put_doc_manifest_from_chunks(
+                &self.db.blob_store.for_head(head),
+                source.to_string(),
+                original,
+                chunks,
+                embeddings,
+                metadata,
+            )?;
+            let commit = self.commit(head, author, &format!("ingest {source}"), vec![manifest])?;
+            Ok((manifest, commit))
+        })
     }
 
     /// Chunk a document, store blobs + manifest, commit, index. Returns
@@ -231,19 +256,21 @@ impl Engine {
         metadata: Option<crate::manifest::ChunkMetadata>,
         author: &str,
     ) -> Result<(Hash, CommitHash)> {
-        let manifest = self
-            .db
-            .manifest_store
-            .put_doc_manifest_from_bytes_with_metadata(
-                &self.db.blob_store.for_head(head),
-                source.to_string(),
-                bytes,
-                chunking,
-                None,
-                metadata,
-            )?;
-        let commit = self.commit(head, author, &format!("ingest {source}"), vec![manifest])?;
-        Ok((manifest, commit))
+        crate::atomic::batched(|| {
+            let manifest = self
+                .db
+                .manifest_store
+                .put_doc_manifest_from_bytes_with_metadata(
+                    &self.db.blob_store.for_head(head),
+                    source.to_string(),
+                    bytes,
+                    chunking,
+                    None,
+                    metadata,
+                )?;
+            let commit = self.commit(head, author, &format!("ingest {source}"), vec![manifest])?;
+            Ok((manifest, commit))
+        })
     }
 
     /// Group-commit writer for `head`: single-op writes coalesce into shared
@@ -436,7 +463,7 @@ impl Engine {
                 .expect("segment cache poisoned")
                 .clear();
             self.db.blob_store.forget();
-            self.runs.write().expect("run cache poisoned").clear();
+            *self.runs.write().expect("run cache poisoned") = Default::default();
             *seen = epoch;
         }
         Ok(())
@@ -514,14 +541,21 @@ impl Engine {
     /// Shred erased blobs and, if any fed the index, rebuild every head so the
     /// derived copies of their text and vectors go too. `record` logs the
     /// erasure once the index lock is held, so a lock timeout logs nothing.
+    /// `alone` shuts writes out until the shred is done.
     pub(crate) fn erase_blobs(
         &self,
+        alone: crate::blob_store::Alone,
         blobs: &[Hash],
         reindex: bool,
         record: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let _lock = self.lock_index(true)?;
+        // Listed before the record: an erasure killed from here on is
+        // finished by the next process to open the database.
+        crate::erasure::list(&self.db.root, blobs)?;
         record()?;
+        // After the record: an id is refused only once an erasure is logged.
+        self.db.blob_store.burn(blobs, &alone)?;
         // Index first, heads before the segments they name: a kill from here
         // on leaves no index built from these blobs, in memory or on disk.
         self.bump_epoch()?;
@@ -533,12 +567,18 @@ impl Engine {
                 }
             }
         }
-        self.db.blob_store.shred(blobs, true)?;
+        self.db.blob_store.shred(blobs, true, &alone)?;
         // Again: a read since the first bump may have cached a blob now shredded.
         self.bump_epoch()?;
+        // Nothing is owed now, and writes go on while the index is rebuilt:
+        // one may store these bytes again, and a retry must not take them.
+        crate::erasure::unlist(&self.db.root)?;
+        drop(alone);
         if reindex {
-            for (_, tip) in self.db.refs.list_heads()? {
-                self.ensure_indexed_locked(tip)?;
+            // The erasure is done: a head that cannot be indexed says so at
+            // its next search.
+            for (_, tip) in self.db.refs.list_heads().unwrap_or_default() {
+                let _ = self.ensure_indexed_locked(tip);
             }
         }
         Ok(())
@@ -813,6 +853,7 @@ impl Engine {
     }
 
     /// [`Self::search`], recording the client's signature on the request.
+    /// A request already on the head's records is refused.
     #[allow(clippy::too_many_arguments)]
     pub fn search_with_request(
         &self,
@@ -822,60 +863,76 @@ impl Engine {
         top_k: usize,
         filter: &SearchFilter,
         principal: Option<&str>,
-        request: Option<SignedRequest>,
+        request: Option<SignedSearch>,
     ) -> Result<Searched> {
-        if head.len() == 64 && head.parse::<Hash>().is_ok() {
-            return Err(anyhow!(
-                "search must name a head to record on; pass a commit hash as `at`"
-            ));
-        }
-        let tip = self.resolve_commit(head)?;
-        // The record names `head`, so the searched commit must be in its history.
-        let commit = match at {
-            Some(c) if c != tip && !crate::sync::is_ancestor(&self.db, c, tip)? => {
-                return Err(anyhow!("commit {c} is not in the history of head '{head}'"));
+        // As a write, from before the lookup: an erasure waits for a search
+        // under way and judges its record, and a search that starts later
+        // finds nothing the erasure took.
+        self.db.blob_store.writing(|| {
+            if head.len() == 64 && head.parse::<Hash>().is_ok() {
+                return Err(anyhow!(
+                    "search must name a head to record on; pass a commit hash as `at`"
+                ));
             }
-            Some(c) => c,
-            None => tip,
-        };
-        let (mode, text, embedding, hits) = match query {
-            SearchQuery::Semantic(q) => (
-                "semantic",
-                Some(q),
-                None,
-                self.search_semantic_unrecorded(commit, q, top_k, filter)?,
-            ),
-            SearchQuery::Vector(e) => (
-                "vector",
-                None,
-                Some(e),
-                self.search_vector_unrecorded(commit, e, top_k, filter)?,
-            ),
-            SearchQuery::Hybrid { text, embedding } => (
-                "hybrid",
-                text,
-                embedding,
-                self.search_hybrid_unrecorded(commit, text, embedding, top_k, filter)?,
-            ),
-        };
-        let record = self.record_at_head(
-            head,
-            recorder::Record {
+            let tip = self.resolve_commit(head)?;
+            // The record names `head`, so the searched commit must be in its history.
+            let commit = match at {
+                Some(c) if c != tip && !crate::sync::is_ancestor(&self.db, c, tip)? => {
+                    return Err(anyhow!("commit {c} is not in the history of head '{head}'"));
+                }
+                Some(c) => c,
+                None => tip,
+            };
+            let (mode, text, embedding, hits) = match query {
+                SearchQuery::Semantic(q) => (
+                    "semantic",
+                    Some(q),
+                    None,
+                    self.search_semantic_unrecorded(commit, q, top_k, filter)?,
+                ),
+                SearchQuery::Vector(e) => (
+                    "vector",
+                    None,
+                    Some(e),
+                    self.search_vector_unrecorded(commit, e, top_k, filter)?,
+                ),
+                SearchQuery::Hybrid { text, embedding } => (
+                    "hybrid",
+                    text,
+                    embedding,
+                    self.search_hybrid_unrecorded(commit, text, embedding, top_k, filter)?,
+                ),
+            };
+            if request.is_some() {
+                // A long chain is read here, where only signed searches wait and
+                // one read serves them all: in the batch, every recording on the
+                // head would wait for it.
+                let one = {
+                    let mut heads = self.reading_served.lock().expect("read locks poisoned");
+                    Arc::clone(heads.entry(head.to_string()).or_default())
+                };
+                let _one = one.lock().unwrap_or_else(|e| e.into_inner());
+                self.note_served(head)?;
+            }
+            let record = self.record_at_head(
+                head,
+                recorder::Record {
+                    commit,
+                    mode: mode.to_string(),
+                    query_text: text.map(str::to_string),
+                    embedding: embedding.map(<[f32]>::to_vec),
+                    top_k,
+                    filter: filter.clone(),
+                    principal: principal.map(str::to_string),
+                    hits: hits.clone(),
+                    request,
+                },
+            )?;
+            Ok(Searched {
                 commit,
-                mode: mode.to_string(),
-                query_text: text.map(str::to_string),
-                embedding: embedding.map(<[f32]>::to_vec),
-                top_k,
-                filter: filter.clone(),
-                principal: principal.map(str::to_string),
-                hits: hits.clone(),
-                request,
-            },
-        )?;
-        Ok(Searched {
-            commit,
-            hits,
-            record,
+                hits,
+                record,
+            })
         })
     }
 
@@ -1049,18 +1106,91 @@ impl Engine {
             hits: hits.to_vec(),
             request: None,
         };
-        self.record_at_head(head, record)
+        // The search was a call of its own: an erasure since may have taken
+        // a hit, and the record of one is not stored after it.
+        self.db.blob_store.writing(|| {
+            let gone = |h: &&EngineHit| !self.db.blob_store.exists(h.chunk_hash);
+            if let Some(hit) = hits.iter().find(gone) {
+                return Err(anyhow!(
+                    "hit {} is no longer stored; search again",
+                    hit.chunk_hash
+                ));
+            }
+            self.record_at_head(head, record)
+        })
     }
 
     fn record_at_head(&self, head: &str, record: recorder::Record) -> Result<Hash> {
-        self.recorder
-            .record(head, record, |batch| self.commit_records(head, batch))
+        // The erase lock before the queue: a leader that waited there for an
+        // erasure would keep back a search the erasure is waiting for.
+        self.db.blob_store.writing(|| {
+            self.recorder
+                .record(head, record, |batch| self.commit_records(head, batch))
+        })
+    }
+
+    /// Bring `head`'s served requests up to its newest record.
+    fn note_served(&self, head: &str) -> Result<()> {
+        let tip = self.db.refs.record_get(head)?;
+        let lock = || self.served.lock().expect("served requests poisoned");
+        let known = lock().get(head).map(|s| s.tip);
+        if known == Some(tip) {
+            return Ok(());
+        }
+        let stop = known.flatten();
+        let mut mus = Vec::new();
+        let mut cursor = tip;
+        while let Some(m) = cursor.filter(|m| Some(*m) != stop) {
+            // Passed over, a request the record holds could be served again.
+            let qm = self
+                .db
+                .manifest_store
+                .get_query_manifest(m)
+                .with_context(|| {
+                    format!(
+                        "signed searches on head '{head}' are refused: record {m} cannot be read"
+                    )
+                })?;
+            mus.extend(qm.request.map(|r| r.mu));
+            cursor = qm.prev;
+        }
+        let mut all = lock();
+        let served = all.entry(head.to_string()).or_default();
+        // Read to the first record, so this is the whole chain.
+        if cursor.is_none() {
+            served.mus.clear();
+        }
+        served.mus.extend(mus);
+        served.tip = tip;
+        Ok(())
     }
 
     /// Chain `batch` after the head's newest record and publish it with one
     /// record-ref update. Records stay off the head's commit history, so
     /// searching never lengthens the ancestry a chunk proof carries.
-    fn commit_records(&self, head: &str, batch: &[recorder::Record]) -> Result<Vec<Hash>> {
+    fn commit_records(
+        &self,
+        head: &str,
+        batch: &[recorder::Record],
+    ) -> Result<Vec<Result<Hash, String>>> {
+        crate::atomic::batched(|| {
+            let done = self.chain_records(head, batch)?;
+            // Waiting searches are answered on return, whatever batch the caller is in.
+            crate::atomic::flush()?;
+            Ok(done)
+        })
+    }
+
+    fn chain_records(
+        &self,
+        head: &str,
+        batch: &[recorder::Record],
+    ) -> Result<Vec<Result<Hash, String>>> {
+        let signed = batch.iter().any(|r| r.request.is_some());
+        // A long chain is read before the lock, which every head's recorders share.
+        if signed {
+            self.note_served(head)?;
+        }
         // Serialize the read-compute-commit of the audit tip across processes:
         // two recorders reading the same tip would mint the same sequence
         // number, which verify_bundle rejects as a duplicate.
@@ -1078,9 +1208,26 @@ impl Engine {
             )),
             None => None,
         };
+        if signed {
+            self.note_served(head)?;
+        }
+        let mut all = self.served.lock().expect("served requests poisoned");
+        let mut served = all.get_mut(head).filter(|_| signed);
+        let mut fresh: HashSet<&[u8]> = HashSet::new();
         let blobs = self.db.blob_store.for_head(head);
-        let mut manifests = Vec::with_capacity(batch.len());
+        let mut outcomes = Vec::with_capacity(batch.len());
+        let mut last = None;
         for r in batch {
+            // Refused before it takes a sequence number or stores its text.
+            if let (Some(req), Some(served)) = (&r.request, &served)
+                && (served.mus.contains(&req.mu) || !fresh.insert(&req.mu))
+            {
+                outcomes.push(Err(
+                    "bad request: this signed request was already served; sign a new one"
+                        .to_string(),
+                ));
+                continue;
+            }
             // Times never go backwards along the chain, so a time window
             // is a contiguous run of sequence numbers.
             let link = match tip.take() {
@@ -1110,7 +1257,7 @@ impl Engine {
                 r.principal.as_deref(),
                 &r.hits,
                 link,
-                r.request.clone(),
+                r.request.as_ref(),
             )?;
             let spine = crate::merkle::spine_append(
                 &spine,
@@ -1118,12 +1265,17 @@ impl Engine {
                 crate::audit::record_leaf(m),
             );
             tip = Some((m, seq, at, spine));
-            manifests.push(m);
+            outcomes.push(Ok(m));
+            last = Some(m);
         }
-        if let Some((last, ..)) = tip {
+        if let Some(last) = last {
             self.db.refs.record_set(head, last)?;
+            if let Some(served) = &mut served {
+                served.tip = Some(last);
+                served.mus.extend(fresh.into_iter().map(<[u8]>::to_vec));
+            }
         }
-        Ok(manifests)
+        Ok(outcomes)
     }
 
     /// Bare, unchained QueryManifest object (`seq = 0`, no `prev`).
@@ -1174,7 +1326,7 @@ impl Engine {
         principal: Option<&str>,
         hits: &[EngineHit],
         link: ChainLink,
-        request: Option<SignedRequest>,
+        request: Option<&SignedSearch>,
     ) -> Result<Hash> {
         let query_text = match query_text {
             Some(q) => Some(blobs.put(q.as_bytes())?),
@@ -1188,6 +1340,15 @@ impl Engine {
             None
         } else {
             Some(serde_json::to_string(filter)?)
+        };
+        let request = match request {
+            Some(s) => Some(SignedRequest {
+                body: blobs.put(s.body.as_bytes())?,
+                mu: s.mu.clone(),
+                key_id: s.key_id.clone(),
+                signature: s.signature.clone(),
+            }),
+            None => None,
         };
         let manifest = QueryManifest {
             schema_version: crate::manifest::MANIFEST_SCHEMA_VERSION,
@@ -1706,6 +1867,71 @@ mod tests {
     }
 
     #[test]
+    fn a_write_ends_on_a_flush_and_shares_it() {
+        use crate::atomic::{Flush, take_trace};
+        let (_tmp, db) = test_db();
+        let engine = Engine::new(db);
+        let flushes = |what: &str| {
+            let trace = take_trace();
+            assert!(trace.len() > 1, "{what} synced nothing: {trace:?}");
+            assert_eq!(trace.last(), Some(&Flush::Full), "{what}");
+            trace.iter().filter(|k| **k == Flush::Full).count()
+        };
+        let cut = || ChunkingSpec {
+            method: "fixed".into(),
+            chunk_size: 64,
+            overlap: 0,
+        };
+        take_trace();
+        engine.db().state_set_at_head("main", b"k", b"v").unwrap();
+        assert_eq!(flushes("a state write"), 1);
+        engine
+            .sessions()
+            .append("main", "s", None, b"a turn", None)
+            .unwrap();
+        assert_eq!(flushes("a session turn"), 1);
+        let doc = engine
+            .db()
+            .manifest_store
+            .put_doc_manifest_from_bytes_with_metadata(
+                &engine.db().blob_store,
+                "src".into(),
+                b"stored and not yet committed",
+                cut(),
+                Some(1),
+                None,
+            )
+            .unwrap();
+        assert_eq!(flushes("a document's objects"), 1);
+        engine
+            .db()
+            .create_commit_at_head("main", "t", "m", vec![])
+            .unwrap();
+        assert_eq!(flushes("a commit"), 1);
+        // Once as the head moves, once for the index built after it.
+        engine.commit("main", "t", "m", vec![doc]).unwrap();
+        assert_eq!(flushes("an indexed commit"), 2);
+        engine
+            .put_document("main", "src", b"auditable content", cut(), None, "t")
+            .unwrap();
+        assert_eq!(flushes("a document"), 2);
+        let search = || {
+            let query = SearchQuery::Semantic("auditable");
+            engine.search("main", None, query, 5, &SearchFilter::default(), None)
+        };
+        search().unwrap();
+        assert_eq!(flushes("a search record"), 1);
+        // Searches waiting on the record are answered when it returns.
+        crate::atomic::batched(|| {
+            search()?;
+            assert_eq!(flushes("a search record inside a batch"), 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(take_trace(), []);
+    }
+
+    #[test]
     fn query_audit_record_roundtrips() {
         let (_tmp, db) = test_db();
         let commit = commit_doc(&db, "main", b"auditable content", None);
@@ -1755,5 +1981,213 @@ mod tests {
             served.is_err(),
             "a search whose record failed returned hits"
         );
+    }
+
+    fn signed(mu: u8) -> Option<SignedSearch> {
+        Some(SignedSearch {
+            body: format!("request {mu}"),
+            mu: vec![mu; 64],
+            key_id: "client".into(),
+            signature: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_repeated_signed_request_is_refused_and_stores_nothing() {
+        let (_tmp, db) = test_db();
+        commit_doc(&db, "main", b"auditable content", None);
+        let root = db.root.clone();
+        let engine = Engine::new(db);
+        let f = SearchFilter::default();
+        let search = |engine: &Engine, mu: u8| {
+            let query = SearchQuery::Semantic("auditable");
+            engine.search_with_request("main", None, query, 5, &f, None, signed(mu))
+        };
+        let first = search(&engine, 1).unwrap().record;
+        let db = engine.db();
+        let stored = db.manifest_store.get_query_manifest(first).unwrap();
+        let body = stored.request.unwrap().body;
+        // Erased, so a repeat that stored its text again would show.
+        let alone = db.blob_store.alone().unwrap();
+        db.blob_store.shred(&[body], true, &alone).unwrap();
+        drop(alone);
+        let err = search(&engine, 1).unwrap_err().to_string();
+        assert!(err.starts_with("bad request"), "{err}");
+        assert_eq!(db.refs.record_get("main").unwrap(), Some(first));
+        assert!(!db.blob_store.exists(body), "a refused repeat stored text");
+
+        // One that starts later reads the records; one already running reads
+        // what another added since.
+        let late = Engine::open(&root).unwrap();
+        assert!(search(&late, 1).is_err());
+        search(&engine, 2).unwrap();
+        assert!(search(&late, 2).is_err());
+        search(&late, 3).unwrap();
+        assert!(search(&engine, 3).is_err());
+    }
+
+    #[test]
+    fn a_record_waiting_for_an_erasure_leaves_the_record_lock_free() {
+        let (_tmp, db) = test_db();
+        commit_doc(&db, "main", b"auditable content", None);
+        let engine = Engine::new(db);
+        let audit = engine.db().root.join(".audit.lock");
+        // As an erasure holds it, for longer than a recorder waits for the record lock.
+        let alone = engine.db().blob_store.alone().unwrap();
+        std::thread::scope(|s| {
+            let searched = s.spawn(|| {
+                let (query, f) = (SearchQuery::Semantic("auditable"), SearchFilter::default());
+                engine.search("main", None, query, 5, &f, None)
+            });
+            // Long enough for the search to reach its record.
+            std::thread::sleep(Duration::from_millis(200));
+            let free = crate::lock::flock_exclusive(&audit, Duration::ZERO).is_ok();
+            drop(alone);
+            searched.join().unwrap().unwrap();
+            assert!(
+                free,
+                "a record waited for an erasure with the record lock held"
+            );
+        });
+    }
+
+    // The mutex a signed search on `main` takes after its lookup, before its record.
+    fn after_lookup(engine: &Engine) -> Arc<Mutex<()>> {
+        let mut heads = engine.reading_served.lock().unwrap();
+        Arc::clone(heads.entry("main".into()).or_default())
+    }
+
+    #[test]
+    fn an_erasure_waits_for_a_search_under_way_and_judges_its_record() {
+        use crate::erasure::{EraseOptions, erase_subject};
+        let (_tmp, db) = test_db();
+        let alice = ChunkMetadata {
+            subject: Some("alice".into()),
+            ..Default::default()
+        };
+        commit_doc(&db, "main", b"alice likes hiking", Some(alice));
+        let engine = Engine::new(db);
+        let db = engine.db();
+        let turn = db.root.join("blobs").join("erase.turn.lock");
+        let one = after_lookup(&engine);
+        let paused = one.lock().unwrap();
+        let found = std::thread::scope(|s| {
+            let searched = s.spawn(|| {
+                let (query, f) = (SearchQuery::Semantic("hiking"), SearchFilter::default());
+                engine.search_with_request("main", None, query, 5, &f, None, signed(1))
+            });
+            // The search holds the mutex's handle once its lookup is done.
+            while Arc::strong_count(&one) < 3 && !searched.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let erased = s.spawn(|| {
+                let opts = EraseOptions {
+                    reason: "request",
+                    requested_by: None,
+                    signer: None,
+                };
+                erase_subject(&engine, "alice", opts)
+            });
+            // Until the erasure waits its turn, or has not waited at all.
+            let waiting = || crate::lock::flock_shared(&turn, Duration::ZERO).is_err();
+            while !waiting() && !erased.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(paused);
+            let found = searched.join().unwrap().unwrap();
+            erased.join().unwrap().unwrap();
+            found
+        });
+        let record = db.manifest_store.get_query_manifest(found.record).unwrap();
+        let about_alice = [record.query_text.unwrap(), record.request.unwrap().body];
+        assert!(!db.blob_store.exists(found.hits[0].chunk_hash));
+        assert!(
+            about_alice.iter().all(|&b| !db.blob_store.exists(b)),
+            "a search that returned alice's chunk kept its query past her erasure"
+        );
+    }
+
+    #[test]
+    fn a_record_joins_its_queue_with_the_erase_lock_shared() {
+        let (_tmp, db) = test_db();
+        let commit = commit_doc(&db, "main", b"auditable content", None);
+        let engine = Arc::new(Engine::new(db));
+        let turn = engine.db().root.join("blobs").join("erase.turn.lock");
+        let one = after_lookup(&engine);
+        let paused = one.lock().unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        // A search under way, which shares the erase lock.
+        let searched = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let (query, f) = (SearchQuery::Semantic("auditable"), SearchFilter::default());
+                let found = engine.search_with_request("main", None, query, 5, &f, None, signed(1));
+                done.send(found.is_ok())
+            })
+        };
+        while Arc::strong_count(&one) < 3 && !searched.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // An erasure, which waits for the search.
+        let erasing = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || drop(engine.db().blob_store.alone()))
+        };
+        while crate::lock::flock_shared(&turn, Duration::ZERO).is_ok() && !erasing.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A record made by hand, which waits for the erasure.
+        let by_hand = {
+            let e = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let f = SearchFilter::default();
+                e.record_query_at_head("main", commit, "semantic", None, None, 5, &f, None, &[])
+            })
+        };
+        // Long enough for it to join the queue, were it not to wait first.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(paused);
+        // Not joined first: were the three waiting on each other, that would hang.
+        let ended = ended.recv_timeout(Duration::from_secs(5));
+        assert_eq!(
+            ended,
+            Ok(true),
+            "a search waited for a record that waited for the erasure"
+        );
+        searched.join().unwrap().unwrap();
+        erasing.join().unwrap();
+        by_hand.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_repeat_fails_alone_in_its_batch() {
+        let (_tmp, db) = test_db();
+        let commit = commit_doc(&db, "main", b"auditable content", None);
+        let engine = Engine::new(db);
+        let record = |request| recorder::Record {
+            commit,
+            mode: "semantic".into(),
+            query_text: Some("auditable".into()),
+            embedding: None,
+            top_k: 5,
+            filter: SearchFilter::default(),
+            principal: None,
+            hits: Vec::new(),
+            request,
+        };
+        engine.commit_records("main", &[record(signed(1))]).unwrap();
+        let batch = [
+            record(signed(1)),
+            record(None),
+            record(signed(2)),
+            record(signed(2)),
+        ];
+        let done = engine.commit_records("main", &batch).unwrap();
+        let landed: Vec<bool> = done.iter().map(Result::is_ok).collect();
+        assert_eq!(landed, [false, true, true, false]);
+        let (tip, newest) = crate::audit::tip_record(engine.db(), "main")
+            .unwrap()
+            .unwrap();
+        assert_eq!((Ok(tip), newest.seq), (done[2].clone(), 2));
     }
 }

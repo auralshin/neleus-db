@@ -240,7 +240,7 @@ fn bm25_proof(seg: &IndexSegment, query: &str) -> (usize, Duration) {
         let entries = &buf[*tlen..];
         let df = (entries.len() / 12) as f32;
         let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-        for e in entries.chunks_exact(12) {
+        for e in entries.as_chunks::<12>().0 {
             let word = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
             let (tf, dl) = (word(4) as f32, word(8) as f32);
             let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avg_dl);
@@ -261,8 +261,10 @@ fn matrix<T: Copy>(path: &Path, parse: fn([u8; 4]) -> T) -> (usize, usize, Vec<T
     let word = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
     let (rows, cols) = (word(0), word(1));
     let data = raw[8..]
-        .chunks_exact(4)
-        .map(|c| parse(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| parse(*c))
         .collect::<Vec<T>>();
     assert_eq!(data.len(), rows * cols, "{}", path.display());
     (rows, cols, data)

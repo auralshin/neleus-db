@@ -149,8 +149,8 @@ pub struct PolicySet {
     pub schema_version: u32,
     #[serde(default)]
     pub policies: Vec<Policy>,
-    /// Optional `http://` webhook posted on each recorded violation. HTTPS
-    /// targets go through a local TLS-terminating forwarder.
+    /// Optional `http://` or `https://` webhook posted on each recorded
+    /// violation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook: Option<String>,
     #[serde(default)]

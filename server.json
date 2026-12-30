@@ -1,0 +1,36 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.auralshin/neleus-db",
+  "title": "Neleus DB",
+  "description": "Long-term memory for AI agents. See what they did, read and learned. Local, free and open source.",
+  "version": "0.7.1",
+  "websiteUrl": "https://neleusdb.xyz",
+  "repository": {
+    "url": "https://github.com/auralshin/neleus-db",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "neleus-db",
+      "version": "0.7.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--db",
+          "description": "Database folder; created on first start.",
+          "format": "filepath",
+          "isRequired": true,
+          "placeholder": "/path/to/agent_db"
+        },
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

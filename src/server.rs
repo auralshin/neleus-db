@@ -1,9 +1,10 @@
-//! std-only HTTP/1.1 server over [`Engine`]; no async runtime, no in-process
-//! TLS (terminate in front).
+//! Blocking HTTP/1.1 server over [`Engine`]; no async runtime. TLS 1.3 when a
+//! certificate pair is configured.
 //!
 //! Security invariants:
 //! - auth required unless `--no-auth` (loopback-only)
-//! - non-loopback bind requires `allow_remote` + configured keys
+//! - non-loopback bind requires `allow_remote` + configured keys, and TLS
+//!   here (`tls`) or in front (`tls_proxy`)
 //! - tenant keys: heads under `<tenant>/` only, forced tenant filter, blob
 //!   upload into their own namespace only, no blob read/pack/refs endpoints
 //! - single writer mutex; readers run concurrently on commit snapshots
@@ -26,6 +27,7 @@ use crate::hash::Hash;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
 const MAX_PACK_BODY: usize = 4 * 1024 * 1024 * 1024;
+const MAX_TRANSCRIPT_BODY: usize = 64 * 1024 * 1024;
 const MAX_TOP_K: usize = 1000;
 const MAX_CONNECTIONS: usize = 256;
 /// Smallest accepted chunk window; with overlap capped at half of it, one
@@ -36,6 +38,15 @@ const MIN_CHUNK_SIZE: usize = 64;
 /// denial of service, so headers get a much tighter budget than bodies.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const HEADER_DEADLINE: Duration = Duration::from_secs(30);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(600);
+/// Routes that store what an agent did.
+const CAPTURES: [&str; 3] = ["/v1/runs/hook", "/v1/runs/transcript", "/v1/traces"];
+/// How long a refused request's unread body is taken for.
+const REFUSAL_DRAIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+/// How often a running server looks for an erasure left part-way, and the
+/// longest it waits after attempts that failed.
+const ERASURE_RETRY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 30_000 });
+const ERASURE_RETRY_MAX: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -56,6 +67,11 @@ pub struct ServerConfig {
     /// it, bundles carry only the unkeyed integrity footer, which anyone editing
     /// the file can recompute. See the `/v1/audit/export` route.
     pub audit_signing_key: Option<std::path::PathBuf>,
+    /// PEM certificate chain and private key. With them the listener speaks
+    /// HTTPS only, and a changed pair is picked up without a restart.
+    pub tls: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// TLS is terminated in front of the listener.
+    pub tls_proxy: bool,
 }
 
 impl Default for ServerConfig {
@@ -67,6 +83,8 @@ impl Default for ServerConfig {
             cors_origin: None,
             bootstrap: true,
             audit_signing_key: None,
+            tls: None,
+            tls_proxy: false,
         }
     }
 }
@@ -80,6 +98,7 @@ pub struct ServerHandle {
     pub audit_public_key: Option<String>,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
+    retry: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ServerHandle {
@@ -89,6 +108,10 @@ impl ServerHandle {
         let _ = TcpStream::connect(self.addr);
         if let Some(join) = self.join.take() {
             let _ = join.join();
+        }
+        if let Some(retry) = self.retry.take() {
+            retry.thread().unpark();
+            let _ = retry.join();
         }
     }
 }
@@ -105,13 +128,44 @@ struct ServerState {
     bootstrap_dead: AtomicBool,
     /// Signs audit bundles exported over HTTP, when configured.
     audit_signer: Option<crate::signing::MlDsaSigner>,
-    write_lock: Mutex<()>,
+    #[cfg(feature = "tls")]
+    tls: Option<Tls>,
+    write_lock: FairLock,
+}
+
+/// A lock handed over in the order it was asked for: a holder that lets go
+/// and asks again goes behind whoever was already waiting.
+#[derive(Default)]
+struct FairLock {
+    /// The next ticket to hand out, and the one being served.
+    turn: Mutex<(u64, u64)>,
+    moved: std::sync::Condvar,
+}
+
+struct FairGuard<'a>(&'a FairLock);
+
+impl FairLock {
+    fn lock(&self) -> FairGuard<'_> {
+        let mut turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = turn.0;
+        turn.0 += 1;
+        while turn.1 != mine {
+            turn = self.moved.wait(turn).unwrap_or_else(|e| e.into_inner());
+        }
+        FairGuard(self)
+    }
+}
+
+impl Drop for FairGuard<'_> {
+    fn drop(&mut self) {
+        self.0.turn.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+        self.0.moved.notify_all();
+    }
 }
 
 impl ServerState {
-    /// A panic while holding the lock poisons it; the guarded data is `()`.
-    fn write_guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.write_lock.lock().unwrap_or_else(|e| e.into_inner())
+    fn write_guard(&self) -> FairGuard<'_> {
+        self.write_lock.lock()
     }
 
     /// Whether the bootstrap token still works. It dies with the first key
@@ -162,6 +216,16 @@ pub fn start(mut engine: Engine, config: ServerConfig) -> Result<ServerHandle> {
         engine.set_commit_signer(Arc::new(crate::signing::MlDsaSigner::from_seed_file(path)?));
     }
 
+    #[cfg(feature = "tls")]
+    let tls = match &config.tls {
+        Some((cert, key)) => Some(Tls::open(cert, key)?),
+        None => None,
+    };
+    #[cfg(not(feature = "tls"))]
+    if config.tls.is_some() {
+        bail!("--tls-cert/--tls-key need the `tls` feature, which this build leaves out");
+    }
+
     let auth_root = if config.no_auth {
         None
     } else {
@@ -178,13 +242,16 @@ pub fn start(mut engine: Engine, config: ServerConfig) -> Result<ServerHandle> {
 
     if !loopback {
         if !config.allow_remote {
-            bail!(
-                "refusing non-loopback bind {addr} without --allow-remote \
-                 (and put a TLS terminator in front of it)"
-            );
+            bail!("refusing non-loopback bind {addr} without --allow-remote");
         }
         if auth_root.is_none() {
             bail!("refusing non-loopback bind {addr} with --no-auth");
+        }
+        if config.tls.is_none() && !config.tls_proxy {
+            bail!(
+                "refusing non-loopback bind {addr} without TLS: pass --tls-cert \
+                 and --tls-key, or --tls-proxy when TLS is terminated in front"
+            );
         }
     }
 
@@ -195,12 +262,20 @@ pub fn start(mut engine: Engine, config: ServerConfig) -> Result<ServerHandle> {
         bootstrap_token: bootstrap_token.clone(),
         bootstrap_dead: AtomicBool::new(false),
         audit_signer,
-        write_lock: Mutex::new(()),
+        #[cfg(feature = "tls")]
+        tls,
+        write_lock: FairLock::default(),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicUsize::new(0));
 
+    let retry = {
+        let (state, stop) = (Arc::clone(&state), Arc::clone(&stop));
+        std::thread::spawn(move || finish_erasures(&state, &stop))
+    };
+
     let stop_accept = Arc::clone(&stop);
+    let plain = config.tls.is_none();
     let join = std::thread::spawn(move || {
         for conn in listener.incoming() {
             if stop_accept.load(Ordering::SeqCst) {
@@ -208,12 +283,15 @@ pub fn start(mut engine: Engine, config: ServerConfig) -> Result<ServerHandle> {
             }
             let Ok(stream) = conn else { continue };
             if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
-                let _ = respond_raw(
-                    &stream,
-                    503,
-                    "application/json",
-                    br#"{"error":"server overloaded","code":"overloaded","hint":"retry shortly; the connection cap was reached"}"#,
-                );
+                // No handshake on the accept loop: a TLS client is just dropped.
+                if plain {
+                    let _ = respond_raw(
+                        &stream,
+                        503,
+                        "application/json",
+                        br#"{"error":"server overloaded","code":"overloaded","hint":"retry shortly; the connection cap was reached"}"#,
+                    );
+                }
                 continue;
             }
             active.fetch_add(1, Ordering::SeqCst);
@@ -227,8 +305,13 @@ pub fn start(mut engine: Engine, config: ServerConfig) -> Result<ServerHandle> {
                         self.0.fetch_sub(1, Ordering::SeqCst);
                     }
                 }
-                let _slot = Slot(active);
+                let slot = Slot(active);
+                // A pack merge the request queues waits until its answer is
+                // sent and the connection closed, clear of the request's locks.
+                let held = crate::atomic::hold_later();
                 let _ = handle_connection(stream, &state);
+                drop(slot);
+                drop(held);
             });
         }
     });
@@ -239,7 +322,31 @@ pub fn start(mut engine: Engine, config: ServerConfig) -> Result<ServerHandle> {
         audit_public_key,
         stop,
         join: Some(join),
+        retry: Some(retry),
     })
+}
+
+/// Finish an erasure a killed process left part-way, as the next open would,
+/// for as long as the server runs. A failed attempt may have dropped the
+/// index, so the next waits twice as long.
+fn finish_erasures(state: &ServerState, stop: &AtomicBool) {
+    let mut wait = ERASURE_RETRY;
+    loop {
+        let until = Instant::now() + wait;
+        while !stop.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::park_timeout(until.saturating_duration_since(Instant::now()));
+        }
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        wait = match crate::erasure::finish(state.engine.db()) {
+            Ok(()) => ERASURE_RETRY,
+            Err(e) => {
+                eprintln!("neleus-db: an erasure left part-way is still unfinished: {e:#}");
+                (wait * 2).min(ERASURE_RETRY_MAX)
+            }
+        };
+    }
 }
 
 // ---------- embedded web console ----------
@@ -384,6 +491,10 @@ struct Request {
     content_encoding: Option<String>,
     /// `x-neleus-head`: the head for clients that cannot put one in the body.
     head: Option<String>,
+    /// `x-neleus-subject`: whose data captured runs hold.
+    subject: Option<String>,
+    /// `x-neleus-time`: when a hook event was seen, in Unix seconds.
+    time: Option<String>,
 }
 
 /// Unlinks a staged upload on every exit path. A `?` unwind mid-copy leaves
@@ -470,6 +581,19 @@ fn gate_write(db: &crate::db::Database, req: &Request, op: &'static str, head: &
     )
 }
 
+/// `gate_write` for runs that carry the event or lines they came from.
+fn gate_capture(db: &crate::db::Database, req: &Request, head: &str) -> Result<()> {
+    crate::policy::enforce_write(
+        db,
+        &crate::policy::WriteContext {
+            op: "runs",
+            head,
+            principal: req.principal.as_ref().map(|p| p.key_id.as_str()),
+            has_provenance: true,
+        },
+    )
+}
+
 /// True when the client addressed us by a loopback name. Paired with a loopback
 /// peer address this rules out DNS rebinding, where an attacker's domain
 /// resolves to 127.0.0.1 but the browser origin stays the attacker's.
@@ -511,7 +635,7 @@ fn bearer_matches(bearer: Option<&str>, expected: &str) -> bool {
 
 /// A `Transfer-Encoding: chunked` body into `body`; `false` once it would
 /// pass `cap`.
-fn read_chunked<R: BufRead>(
+pub(crate) fn read_chunked<R: BufRead>(
     reader: &mut R,
     body: &mut Vec<u8>,
     cap: usize,
@@ -545,6 +669,182 @@ fn read_chunked<R: BufRead>(
     }
 }
 
+/// The stream under a connection: the socket, or TLS over it.
+trait Conn: Read + Write {
+    /// Headers are in: swap the header-phase read bounds for the body's.
+    fn body_phase(&mut self) -> std::io::Result<()>;
+    /// Give the next read `within` and no longer.
+    fn read_within(&mut self, within: Duration) -> std::io::Result<()>;
+}
+
+impl Conn for TcpStream {
+    fn body_phase(&mut self) -> std::io::Result<()> {
+        self.set_read_timeout(Some(BODY_READ_TIMEOUT))
+    }
+
+    fn read_within(&mut self, within: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(within))
+    }
+}
+
+#[cfg(feature = "tls")]
+type TlsStream = rustls::StreamOwned<rustls::ServerConnection, Bounded>;
+
+#[cfg(feature = "tls")]
+impl Conn for TlsStream {
+    fn body_phase(&mut self) -> std::io::Result<()> {
+        self.sock.deadline = None;
+        self.sock.tcp.set_read_timeout(Some(BODY_READ_TIMEOUT))
+    }
+
+    fn read_within(&mut self, within: Duration) -> std::io::Result<()> {
+        self.sock.deadline = Some(Instant::now() + within);
+        self.sock.tcp.set_read_timeout(Some(within))
+    }
+}
+
+/// The socket under TLS, with reads refused once `deadline` passes: a
+/// handshake or a record dribbled in below `read_head` never trips the
+/// per-read socket timeout.
+#[cfg(feature = "tls")]
+struct Bounded {
+    tcp: TcpStream,
+    deadline: Option<Instant>,
+}
+
+#[cfg(feature = "tls")]
+impl Read for Bounded {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.tcp.read(buf)
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Write for Bounded {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// When the certificate and key files were last written.
+#[cfg(feature = "tls")]
+type Stamp = [Option<std::time::SystemTime>; 2];
+
+/// A file can be written again without its time moving, so a load this soon
+/// after its stamp was first seen is not the last word.
+#[cfg(feature = "tls")]
+const SETTLE: Duration = Duration::from_secs(2);
+
+#[cfg(feature = "tls")]
+struct Live {
+    stamp: Stamp,
+    /// When `stamp` was first seen.
+    seen: Instant,
+    /// A load has happened `SETTLE` after `seen`.
+    settled: bool,
+    config: Arc<rustls::ServerConfig>,
+}
+
+/// The certificate pair `serve` presents, reloaded when either file changes.
+#[cfg(feature = "tls")]
+struct Tls {
+    cert: std::path::PathBuf,
+    key: std::path::PathBuf,
+    live: Mutex<Live>,
+}
+
+#[cfg(feature = "tls")]
+impl Tls {
+    fn open(cert: &std::path::Path, key: &std::path::Path) -> Result<Self> {
+        Ok(Self {
+            cert: cert.to_path_buf(),
+            key: key.to_path_buf(),
+            // Stamped before the load: a write in between shows as a change.
+            live: Mutex::new(Live {
+                stamp: Self::stamp(cert, key),
+                seen: Instant::now(),
+                settled: false,
+                config: tls_config(cert, key)?,
+            }),
+        })
+    }
+
+    fn stamp(cert: &std::path::Path, key: &std::path::Path) -> Stamp {
+        [cert, key].map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+    }
+
+    /// The pair for a new connection. A changed pair that does not load is
+    /// reported once and the previous one stays.
+    fn current(&self) -> Arc<rustls::ServerConfig> {
+        let stamp = Self::stamp(&self.cert, &self.key);
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = live.stamp != stamp;
+        if changed {
+            (live.stamp, live.seen) = (stamp, Instant::now());
+        }
+        if changed || !live.settled {
+            // Judged before the load, as the stamp is taken before it.
+            live.settled = live.seen.elapsed() > SETTLE;
+            match tls_config(&self.cert, &self.key) {
+                Ok(config) => live.config = config,
+                Err(e) if changed => {
+                    eprintln!("neleus-db: keeping the previous TLS certificate: {e:#}")
+                }
+                Err(_) => {}
+            }
+        }
+        Arc::clone(&live.config)
+    }
+
+    /// Handshake on `tcp`, reading nothing once `deadline` passes.
+    fn accept(&self, tcp: TcpStream, deadline: Instant) -> Result<TlsStream> {
+        let conn = rustls::ServerConnection::new(self.current())?;
+        let deadline = Some(deadline);
+        let mut tls = rustls::StreamOwned::new(conn, Bounded { tcp, deadline });
+        while tls.conn.is_handshaking() {
+            tls.conn.complete_io(&mut tls.sock)?;
+        }
+        Ok(tls)
+    }
+}
+
+/// TLS 1.3 with the provider's key-exchange order, presenting `cert`.
+#[cfg(feature = "tls")]
+pub(crate) fn tls_config(
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> Result<Arc<rustls::ServerConfig>> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let chain = CertificateDer::pem_file_iter(cert)
+        .and_then(|certs| certs.collect::<std::result::Result<Vec<_>, _>>())
+        .map_err(|e| anyhow!("reading TLS certificate {}: {e}", cert.display()))?;
+    let key_der = PrivateKeyDer::from_pem_file(key)
+        .map_err(|e| anyhow!("reading TLS key {}: {e}", key.display()))?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        // Named: a dependant turning on rustls's `tls12` must not add TLS 1.2.
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(chain, key_der)
+        .with_context(|| {
+            format!(
+                "TLS certificate {} and key {}",
+                cert.display(),
+                key.display()
+            )
+        })?;
+    Ok(Arc::new(config))
+}
+
 fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     // Short timeout while reading headers: the 600s body timeout is per read
     // call and resets on every byte, so a client dribbling one byte at a time
@@ -555,17 +855,43 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
         .peer_addr()
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let deadline = Instant::now() + HEADER_DEADLINE;
+    #[cfg(feature = "tls")]
+    if let Some(tls) = &state.tls {
+        let mut reader = BufReader::new(tls.accept(stream, deadline)?);
+        let served = serve(&mut reader, loopback_peer, deadline, state);
+        // The client reads to the end of the stream and takes a bare close
+        // for a cut.
+        reader.get_mut().conn.send_close_notify();
+        let _ = reader.get_mut().flush();
+        return served;
+    }
+    serve(&mut BufReader::new(stream), loopback_peer, deadline, state)
+}
 
+fn serve<S: Conn>(
+    reader: &mut BufReader<S>,
+    loopback_peer: bool,
+    deadline: Instant,
+    state: &ServerState,
+) -> Result<()> {
     // Request line + headers, bounded in both bytes and wall-clock.
-    let head = match read_head(&mut reader, Instant::now() + HEADER_DEADLINE)? {
+    let head = match read_head(reader, deadline)? {
         HeadRead::Complete(head) => head,
         HeadRead::PeerClosed => return Ok(()),
         HeadRead::TooLarge => {
-            return respond(&stream, 431, &err_json(431, "request headers too large"));
+            return respond(
+                reader.get_mut(),
+                431,
+                &err_json(431, "request headers too large"),
+            );
         }
         HeadRead::TimedOut => {
-            return respond(&stream, 408, &err_json(408, "request headers timed out"));
+            return respond(
+                reader.get_mut(),
+                408,
+                &err_json(408, "request headers timed out"),
+            );
         }
     };
 
@@ -582,6 +908,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     let mut host: Option<String> = None;
     let mut origin: Option<String> = None;
     let (mut content_type, mut content_encoding, mut head_header) = (None, None, None);
+    let (mut subject, mut time) = (None, None);
     for line in lines {
         let Some((k, v)) = line.split_once(':') else {
             continue;
@@ -595,6 +922,8 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
             "content-type" => content_type = Some(v.to_ascii_lowercase()),
             "content-encoding" => content_encoding = Some(v.to_ascii_lowercase()),
             "x-neleus-head" => head_header = Some(v.to_string()),
+            "x-neleus-subject" => subject = Some(v.to_string()),
+            "x-neleus-time" => time = Some(v.to_string()),
             "authorization" => {
                 bearer = v
                     .strip_prefix("Bearer ")
@@ -610,8 +939,14 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     // Authorization header to OPTIONS).
     if method == "OPTIONS" {
         return match &state.cors_origin {
-            Some(origin) => Ok(respond_cors(&stream, 204, "text/plain", b"", origin)?),
-            None => Ok(respond_raw(&stream, 204, "text/plain", b"")?),
+            Some(origin) => Ok(respond_cors(
+                reader.get_mut(),
+                204,
+                "text/plain",
+                b"",
+                origin,
+            )?),
+            None => Ok(respond_raw(reader.get_mut(), 204, "text/plain", b"")?),
         };
     }
 
@@ -627,7 +962,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
         });
         if !host_is_local(host.as_deref()) || !origin_ok {
             return respond(
-                &stream,
+                reader.get_mut(),
                 403,
                 &err_json(403, "forbidden: not a local origin"),
             );
@@ -657,13 +992,13 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
             _ => None,
         };
         if let Some(res) = serve_console(&path, bootstrap, accepts_zstd) {
-            return Ok(respond_static(&stream, &res)?);
+            return Ok(respond_static(reader.get_mut(), &res)?);
         }
         if path == "/" {
             let hint = b"neleus-db is running, but the web console was not bundled \
                          in this build. Rebuild with the `console` feature.\n";
             return Ok(respond_raw(
-                &stream,
+                reader.get_mut(),
                 200,
                 "text/plain; charset=utf-8",
                 hint,
@@ -674,11 +1009,13 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     let pack_upload = method == "POST" && path == "/v1/pack";
     let body_cap = if pack_upload {
         MAX_PACK_BODY
+    } else if path == "/v1/runs/transcript" {
+        MAX_TRANSCRIPT_BODY
     } else {
         MAX_JSON_BODY
     };
     if content_length > body_cap {
-        return respond(&stream, 413, &err_json(413, "request body too large"));
+        return refuse(reader, 413, "request body too large", content_length);
     }
 
     // Authenticate before allocating/reading the body: an unauthenticated
@@ -706,11 +1043,8 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
                         })
                     }
                     _ => {
-                        return respond(
-                            &stream,
-                            401,
-                            &err_json(401, "missing or invalid bearer token"),
-                        );
+                        let said = "missing or invalid bearer token";
+                        return refuse(reader, 401, said, content_length);
                     }
                 },
             }
@@ -720,7 +1054,7 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
     // Body is read only after authentication succeeds. Grow as bytes actually
     // arrive rather than pre-allocating `Content-Length`, which on /v1/pack
     // would let one request claim 4 GiB it never sends.
-    stream.set_read_timeout(Some(Duration::from_secs(600)))?;
+    reader.get_mut().body_phase()?;
     let mut body = Vec::new();
     let mut staged: Option<StagedUpload> = None;
     // Same gate as the route: only an untenanted admin may make us stage 4 GiB.
@@ -729,14 +1063,14 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
             .as_ref()
             .is_some_and(|p| !p.allows(Role::Admin) || p.tenant.is_some())
     {
-        return respond(
-            &stream,
-            403,
-            &err_json(
-                403,
-                "forbidden: pack upload requires an untenanted Admin key",
-            ),
-        );
+        let said = "forbidden: pack upload requires an untenanted Admin key";
+        return refuse(reader, 403, said, content_length);
+    }
+    // Same gate as the route: a key that cannot write is not read 64 MiB from.
+    if path == "/v1/runs/transcript" && principal.as_ref().is_some_and(|p| !p.allows(Role::Writer))
+    {
+        let said = "forbidden: requires Writer role";
+        return refuse(reader, 403, said, content_length);
     }
     let short_body = if pack_upload {
         // A pack upload is up to 4 GiB and its only consumer reads it back from
@@ -749,25 +1083,38 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
             .with_context(|| format!("staging pack upload at {}", tmp.display()))?;
         // Armed before the first operation that can fail with bytes on disk.
         staged = Some(StagedUpload(tmp));
-        let written = std::io::copy(&mut (&mut reader).take(content_length as u64), &mut f)?;
+        let written = std::io::copy(&mut reader.by_ref().take(content_length as u64), &mut f)?;
         f.sync_all()?;
         drop(f);
         written != content_length as u64
     } else if chunked {
-        match read_chunked(&mut reader, &mut body, body_cap) {
+        match read_chunked(reader, &mut body, body_cap) {
             Ok(true) => false,
-            Ok(false) => return respond(&stream, 413, &err_json(413, "request body too large")),
-            Err(_) => return respond(&stream, 400, &err_json(400, "malformed chunked body")),
+            Ok(false) => {
+                return respond(
+                    reader.get_mut(),
+                    413,
+                    &err_json(413, "request body too large"),
+                );
+            }
+            Err(_) => {
+                return respond(
+                    reader.get_mut(),
+                    400,
+                    &err_json(400, "malformed chunked body"),
+                );
+            }
         }
     } else {
-        (&mut reader)
+        reader
+            .by_ref()
             .take(content_length as u64)
             .read_to_end(&mut body)?;
         body.len() != content_length
     };
     if short_body {
         return respond(
-            &stream,
+            reader.get_mut(),
             400,
             &err_json(400, "request body shorter than Content-Length"),
         );
@@ -782,6 +1129,8 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
         content_type,
         content_encoding,
         head: head_header,
+        subject,
+        time,
     };
     let routed = route(state, &request);
     // Reclaim before the response is written rather than at end of scope.
@@ -793,6 +1142,12 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
         Ok(Response::Bytes(content_type, bytes)) => (200, content_type, bytes),
         Err(e) => {
             let (status, msg) = classify_error(&e);
+            // A capture names nothing that can be missing: the fault is the
+            // store's, and a sender keeps what a 5xx turned away.
+            let status = match status {
+                404 if CAPTURES.contains(&request.path.as_str()) => 500,
+                status => status,
+            };
             (
                 status,
                 "application/json",
@@ -801,8 +1156,29 @@ fn handle_connection(stream: TcpStream, state: &ServerState) -> Result<()> {
         }
     };
     match &state.cors_origin {
-        Some(origin) => respond_cors(&stream, status, content_type, &payload, origin)?,
-        None => respond_raw(&stream, status, content_type, &payload)?,
+        Some(origin) => respond_cors(reader.get_mut(), status, content_type, &payload, origin)?,
+        None => respond_raw(reader.get_mut(), status, content_type, &payload)?,
+    }
+    Ok(())
+}
+
+/// Answer a request whose body is not wanted, then take what the client is
+/// still sending for a while: closed with bytes unread, the connection is
+/// reset and the answer can be lost with it.
+fn refuse<S: Conn>(reader: &mut BufReader<S>, status: u16, msg: &str, unread: usize) -> Result<()> {
+    respond(reader.get_mut(), status, &err_json(status, msg))?;
+    let until = Instant::now() + REFUSAL_DRAIN;
+    let mut left = unread.min(MAX_TRANSCRIPT_BODY);
+    let mut buf = [0u8; 64 * 1024];
+    while left > 0 {
+        let within = until.saturating_duration_since(Instant::now());
+        if within.is_zero() || reader.get_mut().read_within(within).is_err() {
+            break;
+        }
+        match reader.read(&mut buf[..left.min(64 * 1024)]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => left -= n,
+        }
     }
     Ok(())
 }
@@ -850,7 +1226,7 @@ fn error_meta(status: u16, msg: &str) -> (&'static str, Option<&'static str>) {
         404 => ("not_found", None),
         413 => (
             "payload_too_large",
-            Some("shrink the body (JSON ≤ 8 MiB, pack ≤ 4 GiB)"),
+            Some("shrink the body (JSON ≤ 8 MiB, session file ≤ 64 MiB, pack ≤ 4 GiB)"),
         ),
         408 => (
             "request_timeout",
@@ -879,7 +1255,7 @@ enum Response {
     Bytes(&'static str, Vec<u8>),
 }
 
-fn respond(stream: &TcpStream, status: u16, body: &Value) -> Result<()> {
+fn respond(stream: impl Write, status: u16, body: &Value) -> Result<()> {
     respond_raw(
         stream,
         status,
@@ -890,7 +1266,7 @@ fn respond(stream: &TcpStream, status: u16, body: &Value) -> Result<()> {
 }
 
 fn respond_cors(
-    stream: &TcpStream,
+    stream: impl Write,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -902,13 +1278,13 @@ fn respond_cors(
         content_type,
         body,
         &format!(
-            "access-control-allow-origin: {origin}\r\naccess-control-allow-headers: authorization, content-type, x-neleus-head\r\naccess-control-allow-methods: GET, POST, OPTIONS\r\n"
+            "access-control-allow-origin: {origin}\r\naccess-control-allow-headers: authorization, content-type, x-neleus-head, x-neleus-subject\r\naccess-control-allow-methods: GET, POST, OPTIONS\r\n"
         ),
     )
 }
 
 fn respond_raw(
-    stream: &TcpStream,
+    stream: impl Write,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -916,7 +1292,7 @@ fn respond_raw(
     respond_with_headers(stream, status, content_type, body, "")
 }
 
-fn respond_static(stream: &TcpStream, res: &StaticResponse) -> std::io::Result<()> {
+fn respond_static(stream: impl Write, res: &StaticResponse) -> std::io::Result<()> {
     let mut extra = format!("cache-control: {}\r\n", res.cache);
     if let Some(enc) = res.encoding {
         extra.push_str(&format!(
@@ -927,7 +1303,7 @@ fn respond_static(stream: &TcpStream, res: &StaticResponse) -> std::io::Result<(
 }
 
 fn respond_with_headers(
-    mut stream: &TcpStream,
+    mut stream: impl Write,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -1004,18 +1380,10 @@ fn principal_id(req: &Request) -> Option<String> {
 
 // ---------- routing ----------
 
-/// A verified client signature and the exact bytes it covers.
-struct Signed {
-    body: String,
-    mu: Vec<u8>,
-    key_id: String,
-    signature: Vec<u8>,
-}
-
 /// A search body, and the client's signature on it. Signed bodies are
 /// `{"request": "<exact JSON>", "signature": "<hex>"}`; an API key with a
 /// client key accepts only those.
-fn signed_search(req: &Request) -> Result<(Value, Option<Signed>)> {
+fn signed_search(req: &Request) -> Result<(Value, Option<crate::engine::SignedSearch>)> {
     let outer = parse_json(&req.body)?;
     let client_key = req.principal.as_ref().and_then(|p| p.client_key.as_deref());
     let Some(inner) = outer.get("request").and_then(Value::as_str) else {
@@ -1043,7 +1411,7 @@ fn signed_search(req: &Request) -> Result<(Value, Option<Signed>)> {
     }
     Ok((
         v,
-        Some(Signed {
+        Some(crate::engine::SignedSearch {
             body: inner.to_string(),
             mu,
             key_id: client.key_id(),
@@ -1116,10 +1484,8 @@ fn runs_write(
             has_provenance: true,
         },
     )?;
-    Ok(Response::Json(
-        200,
-        write(head, principal_id(req).as_deref(), &v)?,
-    ))
+    let written = crate::atomic::batched(|| write(head, principal_id(req).as_deref(), &v))?;
+    Ok(Response::Json(200, written))
 }
 
 fn route(state: &ServerState, req: &Request) -> Result<Response> {
@@ -1378,19 +1744,8 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
                     has_provenance: crate::runs::has_provenance(&v),
                 },
             )?;
-            let run = crate::runs::build(db, head, &v, now)?;
-            let (manifest, commit) = if v.get("commit").and_then(Value::as_bool).unwrap_or(true) {
-                let author = principal_id(req).unwrap_or_else(|| "server".into());
-                let message = match v.get("message").and_then(Value::as_str) {
-                    Some(m) => m.to_string(),
-                    None => format!("{} run", run.model),
-                };
-                let (hashes, commit) =
-                    crate::runs::record(engine, head, &author, &message, &[run], false)?;
-                (hashes[0], commit)
-            } else {
-                (db.manifest_store.put_manifest(&run)?, None)
-            };
+            let author = principal_id(req).unwrap_or_else(|| "server".into());
+            let (manifest, commit) = crate::runs::put(engine, head, &author, &v, now)?;
             Ok(Response::Json(
                 200,
                 json!({"manifest": manifest.to_string(), "commit": commit.map(|c| c.to_string())}),
@@ -1415,7 +1770,8 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
             let v = parse_json(&req.body)?;
             let _w = state.write_guard();
             let now = crate::clock::now_unix()?;
-            let spans = crate::ingest::from_otlp(db, head, &v, now, |has_provenance| {
+            let subject = req.subject.as_deref();
+            let gate = |has_provenance| {
                 crate::policy::enforce_write(
                     db,
                     &crate::policy::WriteContext {
@@ -1425,9 +1781,14 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
                         has_provenance,
                     },
                 )
+            };
+            // One write: an erasure sees the spans' blobs and their commit, or neither.
+            let spans = crate::atomic::batched(|| {
+                let spans = crate::ingest::from_otlp(db, head, subject, &v, now, gate)?;
+                let author = principal_id(req).unwrap_or_else(|| "server".into());
+                crate::runs::record(engine, head, &author, "otlp spans", &spans.runs, true)?;
+                Ok(spans)
             })?;
-            let author = principal_id(req).unwrap_or_else(|| "server".into());
-            crate::runs::record(engine, head, &author, "otlp spans", &spans.runs, true)?;
             Ok(Response::Json(
                 200,
                 match spans.rejected {
@@ -1437,6 +1798,66 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
                         "errorMessage": spans.error,
                     }}),
                 },
+            ))
+        }
+
+        ("POST", "/v1/runs/hook") => {
+            require(req, Role::Writer)?;
+            let head = scope_head(req, req.head.as_deref().unwrap_or("main"))?;
+            let event = parse_json(&req.body)?;
+            let _w = state.write_guard();
+            // The sender's time: the same event sent again builds the same run.
+            let now = match &req.time {
+                Some(seen) => seen
+                    .parse()
+                    .map_err(|_| anyhow!("bad request: x-neleus-time is not Unix seconds"))?,
+                None => crate::clock::now_unix()?,
+            };
+            let gate = || gate_capture(db, req, head);
+            let subject = req.subject.as_deref();
+            let author = principal_id(req).unwrap_or_else(|| "server".into());
+            let commit = crate::ingest::hook(engine, head, subject, &author, &event, now, gate)?;
+            Ok(Response::Json(
+                200,
+                json!({"commit": commit.map(|c| c.to_string())}),
+            ))
+        }
+
+        ("POST", "/v1/runs/transcript") => {
+            require(req, Role::Writer)?;
+            let head = scope_head(req, req.head.as_deref().unwrap_or("main"))?;
+            {
+                let _w = state.write_guard();
+                gate_capture(db, req, head)?;
+            }
+            let text = String::from_utf8_lossy(&req.body);
+            let lines: Vec<&str> = text.lines().collect();
+            let author = principal_id(req).unwrap_or_else(|| "server".into());
+            let subject = req.subject.as_deref();
+            let mut seen = crate::ingest::Seen::default();
+            let (mut added, mut unreadable, mut commit) = (0, 0, None);
+            // The write lock is taken per part, and goes to whoever waits for
+            // it in between: a long file does not hold up every other write.
+            for part in lines.chunks(crate::ingest::PART_LINES) {
+                let part = part.join("\n");
+                let _w = state.write_guard();
+                let found =
+                    crate::ingest::import(engine, head, subject, &author, &part, &mut seen)?;
+                added += found.added;
+                unreadable += found.unreadable;
+                commit = found.commit.or(commit);
+            }
+            let mut hooked: Vec<&String> =
+                seen.hooked.iter().filter(|s| *s.1).map(|s| s.0).collect();
+            hooked.sort();
+            Ok(Response::Json(
+                200,
+                json!({
+                    "added": added,
+                    "hooked": hooked,
+                    "unreadable": unreadable,
+                    "commit": commit.map(|c| c.to_string()),
+                }),
             ))
         }
 
@@ -1483,10 +1904,9 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
             gate_write(db, req, "documents", head)?;
             let author = principal_id(req).unwrap_or_else(|| "server".into());
             let tenant = req.principal.as_ref().and_then(|p| p.tenant.as_deref());
-            Ok(Response::Json(
-                200,
-                crate::runs::lesson(engine, head, &author, tenant, &v)?,
-            ))
+            let lesson =
+                crate::atomic::batched(|| crate::runs::lesson(engine, head, &author, tenant, &v))?;
+            Ok(Response::Json(200, lesson))
         }
         ("POST", "/v1/runs/label") => runs_write(state, req, |head, by, v| {
             crate::runs::label(engine, head, by, v)
@@ -1579,15 +1999,6 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
             // write lock: concurrent searches share one record commit, and the
             // commit itself is CAS-safe.
             gate_write(db, req, "search", at)?;
-            let request = match signed {
-                Some(s) => Some(crate::manifest::SignedRequest {
-                    body: db.blob_store.for_head(at).put(s.body.as_bytes())?,
-                    mu: s.mu,
-                    key_id: s.key_id,
-                    signature: s.signature,
-                }),
-                None => None,
-            };
             let found = engine.search_with_request(
                 at,
                 at_commit,
@@ -1595,7 +2006,7 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
                 top_k,
                 &filter,
                 principal_id(req).as_deref(),
-                request,
+                signed,
             )?;
             let receipt = match &state.audit_signer {
                 Some(s) => Some(crate::audit::issue_receipt(db, at, found.record, s)?),
@@ -1805,7 +2216,6 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
                 200,
                 json!({
                     "objects_added": report.objects_added,
-                    "packs_copied": report.packs_copied,
                     "refs_updated": report.refs_updated,
                     "refs_skipped": report.refs_skipped,
                     "checkpoints_updated": report.checkpoints_updated,
@@ -2015,6 +2425,37 @@ fn route(state: &ServerState, req: &Request) -> Result<Response> {
     }
 }
 
+/// A throwaway CA and a leaf for `names`, as PEM files in `dir`:
+/// `(ca, cert, key)`.
+#[cfg(all(test, feature = "tls"))]
+pub(crate) fn mint_cert(
+    dir: &std::path::Path,
+    names: &[&str],
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::new(Vec::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
+    let issuer = Issuer::new(ca, ca_key);
+    let key = KeyPair::generate().unwrap();
+    let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    let leaf = CertificateParams::new(names).unwrap();
+    let cert_pem = leaf.signed_by(&key, &issuer).unwrap().pem();
+
+    std::fs::create_dir_all(dir).unwrap();
+    let paths = (
+        dir.join("ca.pem"),
+        dir.join("cert.pem"),
+        dir.join("key.pem"),
+    );
+    std::fs::write(&paths.0, ca_pem).unwrap();
+    std::fs::write(&paths.1, cert_pem).unwrap();
+    std::fs::write(&paths.2, key.serialize_pem()).unwrap();
+    paths
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -2128,6 +2569,7 @@ mod tests {
                 cors_origin: None,
                 bootstrap: false,
                 audit_signing_key: None,
+                ..ServerConfig::default()
             },
         )
         .unwrap();
@@ -2419,6 +2861,7 @@ mod tests {
                 cors_origin: None,
                 bootstrap: false,
                 audit_signing_key: None,
+                ..ServerConfig::default()
             },
         )
         .unwrap();
@@ -2713,6 +3156,7 @@ mod tests {
                 cors_origin: None,
                 bootstrap: false,
                 audit_signing_key: Some(server_key),
+                ..ServerConfig::default()
             },
         )
         .unwrap();
@@ -2806,14 +3250,34 @@ mod tests {
         let report = rebuilt("bare.nelaudit", bare).unwrap();
         assert_eq!((report.requests_verified, report.requests_unbound), (0, 1));
 
-        // A replayed envelope is served, but its receipt convicts any bundle
-        // that omits it, and a bundle that carries it shows the replay.
-        let replay: crate::audit::Receipt =
-            serde_json::from_value(search(&envelope).unwrap()["receipt"].clone()).unwrap();
-        let err = crate::audit::reconcile(&first, &[receipt, replay], Some(&server), &[])
+        // A repeated envelope is refused, and nothing is recorded for it.
+        let err = search(&envelope).unwrap_err().to_string();
+        assert!(
+            err.contains("400") && err.contains("already served"),
+            "{err}"
+        );
+        assert_eq!(crate::audit::chain(&db, "main").unwrap().len(), 1);
+
+        // A receipt convicts a bundle that omits its record.
+        let request = request.replace(&hex::encode([5u8; 16]), &hex::encode([6u8; 16]));
+        let resigned = json!({
+            "request": request,
+            "signature": hex::encode(signer.sign_bytes(request.as_bytes())),
+        });
+        let later: crate::audit::Receipt =
+            serde_json::from_value(search(&resigned).unwrap()["receipt"].clone()).unwrap();
+        let err = crate::audit::reconcile(&first, &[receipt, later], Some(&server), &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("dropped a record"), "{err}");
+
+        // A server that recorded one request twice is shown by its bundle.
+        let (tip, mut again) = crate::audit::tip_record(&db, "main").unwrap().unwrap();
+        again.log_spine = crate::audit::spine_after(tip, &again).unwrap();
+        again.seq += 1;
+        again.prev = Some(tip);
+        let forged = db.manifest_store.put_manifest(&again).unwrap();
+        db.refs.record_set("main", forged).unwrap();
         let second = tmp.path().join("second.nelaudit");
         crate::audit::export(&db, "main", 0, u64::MAX, &second, None).unwrap();
         let err = crate::audit::verify_bundle(&second, None, false)
@@ -2923,6 +3387,7 @@ mod tests {
                 cors_origin: None,
                 bootstrap: false,
                 audit_signing_key: Some(key_path),
+                ..ServerConfig::default()
             },
         )
         .unwrap();
@@ -3007,6 +3472,7 @@ mod tests {
                 cors_origin: Some("http://localhost:8089".into()),
                 bootstrap: false,
                 audit_signing_key: None,
+                ..ServerConfig::default()
             },
         )
         .unwrap();
@@ -3033,6 +3499,7 @@ mod tests {
                 cors_origin: None,
                 bootstrap: true,
                 audit_signing_key: None,
+                ..ServerConfig::default()
             },
         )
         .unwrap();
@@ -3089,6 +3556,259 @@ mod tests {
         let handle = start(Engine::open(&root).unwrap(), config()).unwrap();
         assert!(handle.bootstrap_token.is_none());
         handle.shutdown();
+    }
+
+    #[test]
+    fn a_non_loopback_bind_needs_tls_here_or_in_front() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        add_key(&root, "k", Role::Admin, None).unwrap();
+        let config = || ServerConfig {
+            addr: "0.0.0.0:0".into(),
+            allow_remote: true,
+            ..ServerConfig::default()
+        };
+        let refused = start(Engine::open(&root).unwrap(), config()).err().unwrap();
+        let refused = refused.to_string();
+        assert!(refused.contains("--tls-cert"), "{refused}");
+        assert!(refused.contains("--tls-proxy"), "{refused}");
+
+        let fronted = ServerConfig {
+            tls_proxy: true,
+            ..config()
+        };
+        start(Engine::open(&root).unwrap(), fronted)
+            .unwrap()
+            .shutdown();
+        #[cfg(feature = "tls")]
+        {
+            let (_, cert, key) = mint_cert(tmp.path(), &["localhost"]);
+            let tls = ServerConfig {
+                tls: Some((cert, key)),
+                ..config()
+            };
+            start(Engine::open(&root).unwrap(), tls).unwrap().shutdown();
+        }
+    }
+
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn a_certificate_pair_needs_the_tls_feature() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let config = ServerConfig {
+            addr: "127.0.0.1:0".into(),
+            tls: Some(("cert.pem".into(), "key.pem".into())),
+            ..ServerConfig::default()
+        };
+        let refused = start(Engine::open(&root).unwrap(), config).err().unwrap();
+        assert!(refused.to_string().contains("`tls` feature"), "{refused}");
+    }
+
+    /// A TLS server presenting `(cert, key)`: `(handle, admin token)`.
+    #[cfg(feature = "tls")]
+    fn start_tls(
+        tmp: &TempDir,
+        cert: &std::path::Path,
+        key: &std::path::Path,
+    ) -> (ServerHandle, String) {
+        let root = tmp.path().join("db");
+        Database::init(&root).unwrap();
+        let token = add_key(&root, "test", Role::Admin, None).unwrap();
+        let config = ServerConfig {
+            addr: "127.0.0.1:0".into(),
+            tls: Some((cert.to_path_buf(), key.to_path_buf())),
+            ..ServerConfig::default()
+        };
+        (start(Engine::open(&root).unwrap(), config).unwrap(), token)
+    }
+
+    /// `GET /v1/health` over `url`, trusting the system's roots plus `ca`.
+    #[cfg(feature = "tls")]
+    fn health(url: &str, token: &str, ca: Option<&std::path::Path>) -> Result<Vec<u8>> {
+        let within = Duration::from_secs(10);
+        crate::sync::request(
+            url,
+            "GET",
+            "/v1/health",
+            Some(token),
+            &[],
+            None,
+            within,
+            None,
+            ca,
+        )
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn https_round_trips_and_checks_the_certificate() {
+        let tmp = TempDir::new().unwrap();
+        let (ca, cert, key) = mint_cert(&tmp.path().join("a"), &["localhost", "127.0.0.1"]);
+        let (handle, token) = start_tls(&tmp, &cert, &key);
+        let port = handle.addr.port();
+
+        for host in ["localhost", "127.0.0.1"] {
+            let url = format!("https://{host}:{port}");
+            let body = health(&url, &token, Some(&ca)).unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["ok"], true);
+            // A refusal still arrives as a typed status.
+            let err = health(&url, "nlk_wrong", Some(&ca)).unwrap_err();
+            let status = err.downcast_ref::<crate::sync::HttpStatus>().unwrap();
+            assert_eq!(status.status, 401);
+        }
+
+        // A body of several TLS records each way.
+        let url = format!("https://localhost:{port}");
+        let sent: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let within = Duration::from_secs(10);
+        let send = |method: &str, path: &str, body: Option<&[u8]>| {
+            crate::sync::request(
+                &url,
+                method,
+                path,
+                Some(&token),
+                &[],
+                body,
+                within,
+                None,
+                Some(&ca),
+            )
+            .unwrap()
+        };
+        let stored: Value =
+            serde_json::from_slice(&send("POST", "/v1/blobs", Some(&sent))).unwrap();
+        let path = format!("/v1/blobs/{}", stored["hash"].as_str().unwrap());
+        assert_eq!(send("GET", &path, None), sent);
+
+        // Signed by a CA the client does not trust.
+        let err = health(&url, &token, None).unwrap_err();
+        assert!(format!("{err:#}").contains("UnknownIssuer"), "{err:#}");
+        let (other_ca, ..) = mint_cert(&tmp.path().join("b"), &["localhost"]);
+        assert!(health(&url, &token, Some(&other_ca)).is_err());
+        handle.shutdown();
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn https_refuses_a_certificate_for_another_name() {
+        let tmp = TempDir::new().unwrap();
+        let (ca, cert, key) = mint_cert(tmp.path(), &["other.example"]);
+        let (handle, token) = start_tls(&tmp, &cert, &key);
+        let url = format!("https://127.0.0.1:{}", handle.addr.port());
+        let err = health(&url, &token, Some(&ca)).unwrap_err();
+        assert!(format!("{err:#}").contains("not valid for name"), "{err:#}");
+        handle.shutdown();
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn plain_http_to_a_tls_listener_fails_without_an_answer() {
+        let tmp = TempDir::new().unwrap();
+        let (_, cert, key) = mint_cert(tmp.path(), &["localhost"]);
+        let (handle, token) = start_tls(&tmp, &cert, &key);
+        let url = format!("http://{}", handle.addr);
+        let err = health(&url, &token, None).unwrap_err();
+        assert!(err.downcast_ref::<crate::sync::HttpStatus>().is_none());
+        handle.shutdown();
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_new_certificate_pair_is_served_without_a_restart() {
+        let tmp = TempDir::new().unwrap();
+        let (old_ca, old_cert, old_key) = mint_cert(&tmp.path().join("old"), &["localhost"]);
+        let (new_ca, new_cert, new_key) = mint_cert(&tmp.path().join("new"), &["localhost"]);
+        let (cert, key) = (tmp.path().join("cert.pem"), tmp.path().join("key.pem"));
+        std::fs::copy(&old_cert, &cert).unwrap();
+        std::fs::copy(&old_key, &key).unwrap();
+        let (handle, token) = start_tls(&tmp, &cert, &key);
+        let url = format!("https://localhost:{}", handle.addr.port());
+        health(&url, &token, Some(&old_ca)).unwrap();
+
+        // Stamps are set by hand: two writes can share one mtime tick.
+        let written = std::fs::metadata(&cert).unwrap().modified().unwrap();
+        let touch = |path: &std::path::Path, secs: u64| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(written + Duration::from_secs(secs))
+                .unwrap();
+        };
+        std::fs::copy(&new_cert, &cert).unwrap();
+        std::fs::copy(&new_key, &key).unwrap();
+        touch(&cert, 10);
+        touch(&key, 10);
+        health(&url, &token, Some(&new_ca)).unwrap();
+        assert!(health(&url, &token, Some(&old_ca)).is_err());
+
+        // A pair that does not load leaves the last good one in place.
+        std::fs::write(&cert, "not a certificate").unwrap();
+        touch(&cert, 20);
+        health(&url, &token, Some(&new_ca)).unwrap();
+        std::fs::copy(&old_cert, &cert).unwrap();
+        touch(&cert, 30);
+        health(&url, &token, Some(&new_ca)).unwrap();
+
+        // A pair written in two steps inside one mtime tick: the half-written
+        // one is read first, and the whole one must still be picked up.
+        let tick = std::time::SystemTime::now();
+        let stamp = |path: &std::path::Path| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(tick).unwrap();
+        };
+        std::fs::write(&cert, "not a certificate").unwrap();
+        stamp(&cert);
+        stamp(&key);
+        health(&url, &token, Some(&new_ca)).unwrap();
+        std::fs::copy(&old_cert, &cert).unwrap();
+        std::fs::copy(&old_key, &key).unwrap();
+        stamp(&cert);
+        stamp(&key);
+        health(&url, &token, Some(&old_ca)).unwrap();
+        handle.shutdown();
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn the_handshake_is_tls_1_3_with_the_hybrid_key_exchange() {
+        let tmp = TempDir::new().unwrap();
+        let (ca, cert, key) = mint_cert(tmp.path(), &["127.0.0.1"]);
+        let tls = Tls::open(&cert, &key).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        // Never answered: only the handshake matters here.
+        let client = std::thread::spawn(move || health(&url, "nlk_any", Some(&ca)).is_err());
+        let (tcp, _) = listener.accept().unwrap();
+        let stream = tls.accept(tcp, Instant::now() + HEADER_DEADLINE).unwrap();
+        assert_eq!(
+            stream.conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        let group = stream.conn.negotiated_key_exchange_group().unwrap();
+        assert_eq!(group.name(), rustls::NamedGroup::X25519MLKEM768);
+        drop(stream);
+        assert!(client.join().unwrap());
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_handshake_past_its_deadline_is_dropped() {
+        let tmp = TempDir::new().unwrap();
+        let (_, cert, key) = mint_cert(tmp.path(), &["localhost"]);
+        let tls = Tls::open(&cert, &key).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Connected and silent.
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        // Backstop: without the deadline this read would never return.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let err = tls.accept(stream, Instant::now()).err().unwrap();
+        let err = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -3168,6 +3888,31 @@ mod tests {
     }
 
     #[test]
+    fn transcript_body_cap_needs_a_key_that_can_write() {
+        use std::io::{Read, Write};
+        let tmp = TempDir::new().unwrap();
+        let (handle, _url, _admin) = start_server(&tmp, false);
+        let reader = add_key(&tmp.path().join("db"), "r", Role::Reader, None).unwrap();
+        // Declares a body over the JSON cap and never sends it.
+        let mut s = TcpStream::connect(handle.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "POST /v1/runs/transcript HTTP/1.1\r\nhost: localhost\r\n\
+             authorization: Bearer {reader}\r\ncontent-length: 9000000\r\n\r\n"
+        )
+        .unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).unwrap();
+        assert_eq!(String::from_utf8_lossy(&head), "HTTP/1.1 403");
+        // The body never comes: the connection is closed, not waited on.
+        s.set_read_timeout(Some(REFUSAL_DRAIN * 2)).unwrap();
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).unwrap();
+        handle.shutdown();
+    }
+
+    #[test]
     fn run_records_trace_fields_and_validates_parent_span() {
         let tmp = TempDir::new().unwrap();
         let (handle, url, token) = start_server(&tmp, false);
@@ -3213,6 +3958,7 @@ mod tests {
                 cors_origin: None,
                 bootstrap: false,
                 audit_signing_key: None,
+                ..ServerConfig::default()
             },
         )
         .unwrap();
@@ -3251,6 +3997,23 @@ mod tests {
         .unwrap();
         let report = crate::report::parse(std::str::from_utf8(&page).unwrap()).unwrap();
         assert_eq!(crate::report::verify(&report, None).unwrap().runs, 1);
+
+        // A trace too large for one page is the caller's to narrow.
+        let half = "a".repeat(600 << 10);
+        let big = serde_json::json!({"head": "acme/agent", "model": "m", "trace_id": "big",
+                                     "prompt": half, "output": half});
+        post_json(&url, "/v1/runs", Some(&acme), big);
+        let body = serde_json::json!({"head": "acme/agent", "trace": "big"}).to_string();
+        let refused = http_request(
+            &url,
+            "POST",
+            "/v1/runs/report",
+            Some(&acme),
+            &[],
+            Some(body.as_bytes()),
+        )
+        .unwrap_err();
+        assert!(refused.to_string().contains("400"), "{refused}");
 
         // An OTLP exporter posts spans with the same key; the head rides a header.
         let span = serde_json::json!({"resourceSpans": [{"scopeSpans": [{"spans": [{
@@ -3309,6 +4072,320 @@ mod tests {
             );
             assert!(refused.is_err(), "{body}");
         }
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_write_holds_the_erase_lock_until_its_commit() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, url, token) = start_server(&tmp, false);
+        let json = ("content-type", "application/json");
+        let main = ("x-neleus-head", "main");
+        let span = serde_json::json!({"resourceSpans": [{"scopeSpans": [{"spans": [{
+            "traceId": "0A", "startTimeUnixNano": "5000000000", "endTimeUnixNano": "6000000000",
+            "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+                {"key": "gen_ai.provider.name", "value": {"stringValue": "openai"}},
+                {"key": "gen_ai.request.model", "value": {"stringValue": "gpt-x"}},
+            ],
+        }]}]}]});
+        let run = post_json(
+            &url,
+            "/v1/runs",
+            token.as_deref(),
+            serde_json::json!({"head": "main", "model": "m", "prompt": "what went wrong"}),
+        );
+        let step = serde_json::json!({
+            "type": "user", "sessionId": "old", "timestamp": "2026-01-02T03:04:05.678Z",
+            "message": {"role": "user", "content": "hello"},
+        });
+        let writes = [
+            (
+                "/v1/documents",
+                vec![json],
+                serde_json::json!({"head": "main", "source": "kb.md",
+                                   "chunks": [{"text": "cats purr when content"}]}),
+            ),
+            (
+                "/v1/runs",
+                vec![json],
+                serde_json::json!({"head": "main", "model": "m", "prompt": "summarise the notes"}),
+            ),
+            (
+                "/v1/runs/hook",
+                vec![main],
+                serde_json::json!({"hook_event_name": "UserPromptSubmit",
+                                   "session_id": "live", "prompt": "fix the test"}),
+            ),
+            ("/v1/traces", vec![json, main], span),
+            // A session file is one step a line.
+            ("/v1/runs/transcript", vec![main], step),
+            (
+                "/v1/runs/lesson",
+                vec![json],
+                serde_json::json!({"head": "main", "text": "check the logs first",
+                                   "runs": [run["manifest"]]}),
+            ),
+        ];
+        for (path, headers, body) in writes {
+            let post = || {
+                let body = body.to_string();
+                http_request(
+                    &url,
+                    "POST",
+                    path,
+                    token.as_deref(),
+                    &headers,
+                    Some(body.as_bytes()),
+                )
+                .unwrap();
+            };
+            assert!(
+                crate::erasure::held_until_commit(&tmp.path().join("db"), post),
+                "{path} let go of the erase lock before its commit"
+            );
+        }
+        // A session turn and a state value end on a state ref, not a commit.
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let long = vec![b'v'; crate::state::INLINE_VALUE_MAX + 1];
+        let staged = [
+            (
+                "/v1/sessions/append",
+                serde_json::json!({"head": "main", "session_id": "s", "content": "hi"}),
+            ),
+            (
+                "/v1/state/set",
+                serde_json::json!({"head": "main", "key": b64(b"k"), "value": b64(&long)}),
+            ),
+        ];
+        for (path, body) in staged {
+            let post = || {
+                post_json(&url, path, token.as_deref(), body);
+            };
+            assert!(
+                crate::erasure::held_until(&tmp.path().join("db"), "refs/.refs.lock", post),
+                "{path} let go of the erase lock before its state ref"
+            );
+        }
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_merge_a_request_queues_runs_once_its_connection_is_closed() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, url, token) = start_server(&tmp, false);
+        let packs = || {
+            let dir = tmp.path().join("db").join("blobs").join("pack");
+            let packs = std::fs::read_dir(dir).unwrap().map(|p| p.unwrap().path());
+            packs
+                .filter(|p| p.extension().is_some_and(|e| e == "pack"))
+                .count()
+        };
+        for i in 0..crate::packstore::MERGE_AT + 4 {
+            let body = serde_json::json!({"head": "main", "model": "m", "prompt": format!("p{i}")});
+            let put = post_json(&url, "/v1/runs", token.as_deref(), body);
+            assert!(put["commit"].is_string(), "{put}");
+        }
+        // No request ran the merge: each waited for its connection to close.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while packs() > crate::packstore::MERGE_AT && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(packs() <= crate::packstore::MERGE_AT, "{} packs", packs());
+        handle.shutdown();
+    }
+
+    #[test]
+    fn hook_events_and_session_files_post_as_runs() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, url, token) = start_server(&tmp, false);
+        let t = token.as_deref();
+        let post = |path: &str, body: &str| -> Value {
+            let head = [("x-neleus-head", "main"), ("x-neleus-subject", "alice")];
+            let raw = http_request(&url, "POST", path, t, &head, Some(body.as_bytes())).unwrap();
+            serde_json::from_slice(&raw).unwrap()
+        };
+        let matched =
+            |filter: Value| post_json(&url, "/v1/runs/list", t, filter)["matched"].clone();
+
+        let event = serde_json::json!({"hook_event_name": "UserPromptSubmit",
+                                       "session_id": "live", "prompt": "fix the test"});
+        let hooked = post("/v1/runs/hook", &event.to_string());
+        assert!(hooked["commit"].is_string(), "{hooked}");
+        let ignored = serde_json::json!({"hook_event_name": "Notification", "session_id": "live"});
+        assert!(post("/v1/runs/hook", &ignored.to_string())["commit"].is_null());
+        assert_eq!(
+            matched(serde_json::json!({"head": "main", "origin": "hook:claude-code"})),
+            1
+        );
+
+        let line = |session: &str, kind: &str, message: Value| {
+            serde_json::json!({"type": kind, "sessionId": session, "message": message,
+                               "timestamp": "2026-01-02T03:04:05.678Z"})
+            .to_string()
+        };
+        let asked = serde_json::json!({"role": "user", "content": "hello"});
+        let said = serde_json::json!({"model": "m", "stop_reason": "end_turn",
+                                      "content": [{"type": "text", "text": "done"}]});
+        let file = [
+            line("old", "user", asked.clone()),
+            line("old", "assistant", said),
+            line("live", "user", asked),
+            "{ cut off".to_string(),
+        ]
+        .join("\n");
+        let first = post("/v1/runs/transcript", &file);
+        assert_eq!(first["added"], 2, "{first}");
+        assert_eq!(first["hooked"], serde_json::json!(["live"]));
+        assert_eq!(first["unreadable"], 1);
+        assert!(first["commit"].is_string());
+        let again = post("/v1/runs/transcript", &file);
+        assert_eq!(again["added"], 0, "{again}");
+        assert!(again["commit"].is_null());
+        assert_eq!(
+            matched(serde_json::json!({"head": "main", "trace": "old"})),
+            2
+        );
+        // The header names whose data the hook's run and the file's runs hold.
+        assert_eq!(
+            matched(serde_json::json!({"head": "main", "subject": "alice"})),
+            3
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn the_write_lock_goes_to_whoever_was_waiting() {
+        let lock = FairLock::default();
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            let held = lock.lock();
+            s.spawn(|| {
+                let _held = lock.lock();
+                order.lock().unwrap().push("waiter");
+            });
+            // Until the waiter has its ticket.
+            while lock.turn.lock().unwrap().0 < 2 {
+                std::thread::yield_now();
+            }
+            drop(held);
+            let _again = lock.lock();
+            order.lock().unwrap().push("holder");
+        });
+        assert_eq!(*order.lock().unwrap(), ["waiter", "holder"]);
+    }
+
+    #[test]
+    fn a_store_fault_under_a_capture_is_not_a_404() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, url, token) = start_server(&tmp, false);
+        let hook = |prompt: &str| {
+            let event = serde_json::json!({"hook_event_name": "UserPromptSubmit",
+                                           "session_id": "s", "prompt": prompt})
+            .to_string();
+            let sent = Some(event.as_bytes());
+            http_request(&url, "POST", "/v1/runs/hook", token.as_deref(), &[], sent)
+        };
+        hook("one").unwrap();
+        // The head's objects are gone: nothing the event names.
+        let objects = tmp.path().join("db").join("objects");
+        std::fs::remove_dir_all(&objects).unwrap();
+        std::fs::create_dir(&objects).unwrap();
+        let err = hook("two").unwrap_err();
+        let status = err.downcast_ref::<crate::sync::HttpStatus>().unwrap();
+        assert_eq!(status.status, 500, "{status}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_hook_time_that_is_not_a_number_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, url, token) = start_server(&tmp, false);
+        let event = serde_json::json!({"hook_event_name": "UserPromptSubmit",
+                                       "session_id": "s", "prompt": "p"})
+        .to_string();
+        let named = [("x-neleus-time", "soon")];
+        let sent = Some(event.as_bytes());
+        let err = http_request(
+            &url,
+            "POST",
+            "/v1/runs/hook",
+            token.as_deref(),
+            &named,
+            sent,
+        )
+        .unwrap_err();
+        let status = err.downcast_ref::<crate::sync::HttpStatus>().unwrap();
+        assert_eq!(status.status, 400, "{status}");
+        assert!(status.body.contains("x-neleus-time"), "{status}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_refusal_reaches_a_client_still_sending_its_body() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, url, admin) = start_server(&tmp, false);
+        let reader = add_key(&tmp.path().join("db"), "r", Role::Reader, None).unwrap();
+        let body = vec![b'\n'; 32 * 1024 * 1024];
+        let status = |path: &str, token: &str| {
+            let err = http_request(&url, "POST", path, Some(token), &[], Some(&body)).unwrap_err();
+            match err.downcast_ref::<crate::sync::HttpStatus>() {
+                Some(status) => status.status,
+                None => panic!("{path}: {err:#}"),
+            }
+        };
+        assert_eq!(status("/v1/runs/transcript", &reader), 403);
+        assert_eq!(status("/v1/runs/hook", admin.as_deref().unwrap()), 413);
+        assert_eq!(status("/v1/runs/transcript", "nlk_wrong"), 401);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_session_file_stored_in_parts_keeps_a_call_with_its_result() {
+        let tmp = TempDir::new().unwrap();
+        let (handle, url, token) = start_server(&tmp, false);
+        let t = token.as_deref();
+        let line = |kind: &str, message: Value| {
+            serde_json::json!({"type": kind, "sessionId": "s", "message": message,
+                               "timestamp": "2026-01-02T03:04:05.678Z"})
+            .to_string()
+        };
+        let call =
+            serde_json::json!({"type": "tool_use", "id": "c1", "name": "Read", "input": "a"});
+        let result =
+            serde_json::json!({"type": "tool_result", "tool_use_id": "c1", "content": "read"});
+        let mut lines = vec![line(
+            "assistant",
+            serde_json::json!({"model": "m", "content": [call]}),
+        )];
+        // Rows that are not steps, enough to put the result in the next part.
+        let filler = line("system", Value::Null);
+        lines.extend(std::iter::repeat_n(filler, crate::ingest::PART_LINES));
+        lines.push(line(
+            "user",
+            serde_json::json!({"role": "user", "content": [result]}),
+        ));
+        let body = lines.join("\n");
+        let raw = http_request(
+            &url,
+            "POST",
+            "/v1/runs/transcript",
+            t,
+            &[],
+            Some(body.as_bytes()),
+        )
+        .unwrap();
+        let found: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(found["added"], 1, "{found}");
+        assert!(found["commit"].is_string(), "{found}");
+        let tools = post_json(
+            &url,
+            "/v1/runs/list",
+            t,
+            serde_json::json!({"head": "main", "tool": "Read"}),
+        );
+        assert_eq!(tools["matched"], 1, "{tools}");
         handle.shutdown();
     }
 

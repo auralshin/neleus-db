@@ -76,28 +76,31 @@ impl<'a> SessionStore<'a> {
     ) -> Result<(u64, Hash)> {
         Self::validate_id(session_id)?;
         let now = now_unix()?;
-        let content_hash = self.db.blob_store.for_head(head).put(content)?;
-        // The seq is chosen from the root the CAS publishes against, so two
-        // appenders cannot mint the same turn.
-        let mut seq = 0;
-        self.db.apply_state_update_with_cas(head, |base_root| {
-            seq = self.next_seq(base_root, session_id)?;
-            let record = SessionRecord {
-                schema_version: SESSION_SCHEMA_VERSION,
-                session_id: session_id.to_string(),
-                seq,
-                role: role.map(str::to_string),
-                content: content_hash,
-                created_at: now,
-                expires_at: ttl_secs.map(|t| now.saturating_add(t)),
-            };
-            let bytes = crate::canonical::to_cbor(&record)?;
-            self.db
-                .state_store
-                .for_head(head)
-                .set(base_root, &Self::key(session_id, seq), &bytes)
-        })?;
-        Ok((seq, content_hash))
+        crate::atomic::batched(|| {
+            let content_hash = self.db.blob_store.for_head(head).put(content)?;
+            // The seq is chosen from the root the CAS publishes against, so two
+            // appenders cannot mint the same turn.
+            let mut seq = 0;
+            self.db.apply_state_update_with_cas(head, |base_root| {
+                seq = self.next_seq(base_root, session_id)?;
+                let record = SessionRecord {
+                    schema_version: SESSION_SCHEMA_VERSION,
+                    session_id: session_id.to_string(),
+                    seq,
+                    role: role.map(str::to_string),
+                    content: content_hash,
+                    created_at: now,
+                    expires_at: ttl_secs.map(|t| now.saturating_add(t)),
+                };
+                let bytes = crate::canonical::to_cbor(&record)?;
+                self.db.state_store.for_head(head).set(
+                    base_root,
+                    &Self::key(session_id, seq),
+                    &bytes,
+                )
+            })?;
+            Ok((seq, content_hash))
+        })
     }
 
     fn next_seq(&self, root: Hash, session_id: &str) -> Result<u64> {

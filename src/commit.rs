@@ -201,6 +201,11 @@ impl CommitStore {
         }
         // A commit or state node here breaks gc and chunk proofs on the head.
         for manifest in manifests {
+            // Stored, or staged by this thread: one another writer has only
+            // staged may never reach a pack.
+            if !self.objects.exists(*manifest) {
+                return Err(anyhow!("manifest {manifest} is not a stored manifest"));
+            }
             self.objects
                 .get_typed_bytes(crate::manifest::MANIFEST_TAG, *manifest)
                 .map_err(|e| anyhow!("manifest {manifest} is not a stored manifest: {e}"))?;
