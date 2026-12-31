@@ -3,7 +3,7 @@
   "name": "io.github.auralshin/neleus-db",
   "title": "Neleus DB",
   "description": "Long-term memory for AI agents. See what they did, read and learned. Local, free and open source.",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "websiteUrl": "https://neleusdb.xyz",
   "repository": {
     "url": "https://github.com/auralshin/neleus-db",
@@ -13,7 +13,7 @@
     {
       "registryType": "cargo",
       "identifier": "neleus-db",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "transport": {
         "type": "stdio"
       },
